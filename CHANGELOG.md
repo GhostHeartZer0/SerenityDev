@@ -2,6 +2,9 @@
 All notable changes to the "SerenityDev" extension will be documented in this file.
 
 ## Version 1.6.8
+- **Dependency Security & Vulnerability Remediation (`package.json`, `package-lock.json`)**:
+  - Pinned and upgraded vulnerable transitive dependencies via overrides: `shell-quote` (1.12.0), `markdown-it` (14.3.3), `fast-uri` (3.1.9), `undici` (7.30.1), `brace-expansion` (5.0.12), and `js-yaml` (4.3.2).
+  - Resolved 0 npm vulnerabilities and eliminated Dependabot security alerts.
 - **Extension Server Resolution Fix (`src/extension.ts`)**:
   - Updated `findServerScript()` to prioritize `vscode.workspace.workspaceFolders` before `context.extensionPath`, preventing booting the bundled stale server over live workspace updates.
 - **Packaging Hygiene (`.vscodeignore`)**:
