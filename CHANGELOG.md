@@ -24,8 +24,9 @@ All notable changes to the "SerenityDev" extension will be documented in this fi
   - Stripped internal thoughts and tool context before saving user turns to `sessions_history`.
 - **Test Suite Isolation (`src/test/test_all_features.py`, `src/test/test_mcp.py`)**:
   - Isolated configuration and long-term memory to `tempfile` directories during test runs.
-- **Dependency Updates (`package-lock.json`)**:
+- **Dependency Updates (`package.json`, `package-lock.json`)**:
   - Updated `@azure/identity` (`4.13.2` -> `4.14.1`) and `@azure/msal-node` (`5.6.0` -> `7.2.3`).
+  - Pinned and upgraded vulnerable transitive dependencies via `overrides`: `minimatch` (`11.0.9`, `^11.0.1`), `qs` (`6.17.1`, `^6.16.1`), `glob` (`14.0.6`, `^14.0.2`), and `serialize-javascript` (`7.1.4`, `^7.1.3`), resolving all 15 npm audit vulnerabilities.
 
 ## Version 1.6.8
 - **Dependency Security & Vulnerability Remediation (`package.json`, `package-lock.json`)**:
