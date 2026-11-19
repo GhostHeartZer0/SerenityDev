@@ -6,6 +6,14 @@ File Path: `file:///c:/Users/ccrg6/Desktop/Hub/Serenities/SerenityDev/TODO.txt`
 ACTIVE TODO ITEMS & PRIORITIES
 =========================================
 
+[DONE] Diagnostic Scan & Extension Fixes (v1.6.9):
+- Server Latency & Model Cache: Cached model info with (path, mtime); eliminated repeated recursive disk scans; /api/status dropped from 3575ms to 31ms; /api/models dropped from 11000ms to 11ms.
+- Zombie Clean & VRAM Recovery: Terminated 4 zombie llama-server.exe processes; freed 3.7+ GiB VRAM; auto-kill on startup and shutdown; mapped turbo cache to q4_0 for llama-server.
+- Test Suite Isolation: Isolated serenity_config.json and long_term_memory.json to tempfile in test_all_features.py and test_mcp.py.
+- VS Code Extension & VSIX Packaging: Switched isServerOnline() to /health (28ms); raised /api/models timeout to 8s; workspace .venv priority; webview ensureServerStarted + interval cleanup + dropdown fix; activitybar icon fixed; .vscodeignore pruned VSIX from 2.28 MB to 576 KB; reinstalled into VS Code.
+- Gemma-4 Templating & Thought Channel: Replaced <|turn|> with official <turn|>; fixed thought filter flush; stripped internal thoughts from session history.
+- MCP Specs: Standardized JSON-RPC status codes to 200; fixed free_port pid check in start_native_mcp.py. [Done]
+
 [DONE] 4-IDE Interface & Server Crash Bugfixes (v1.6.8):
 - Extension Server Resolution: findServerScript() in src/extension.ts checks workspaceFolders before context.extensionPath.
 - Packaging Cleanup: .vscodeignore excludes venv/**, .idea/**, .pytest_cache/**, Edge Gallery/**, jetbrains-plugin/**.

@@ -55,7 +55,7 @@
         {
           "id": "serenity-explorer",
           "title": "SerenityDev Agent",
-          "icon": "$(outline-disclosure)"
+          "icon": "serenity_icon.png"
         }
       ]
     },

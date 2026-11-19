@@ -33,7 +33,7 @@ def free_port(port: int):
                 parts = line.split()
                 if len(parts) >= 5 and "LISTENING" in parts:
                     pid = parts[-1]
-                    if pid != "0" and int(pid) != str(os.getpid()):
+                    if pid != "0" and int(pid) != os.getpid():
                         subprocess.run(f"taskkill /F /PID {pid}", shell=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     except Exception:
         pass

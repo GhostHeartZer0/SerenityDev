@@ -1,6 +1,32 @@
 # Change Log
 All notable changes to the "SerenityDev" extension will be documented in this file.
 
+## Version 1.6.9
+- **Latency & Cache Optimization (`serenitydevserver.py`)**:
+  - Added in-memory `MODEL_METADATA_CACHE` keyed by `(path, mtime)` to avoid recursive disk and GGUF header rereads.
+  - Slashed `/api/status` latency from `3575 ms` to `31 ms` and `/api/models` from `5790?11781 ms` to `11 ms`.
+  - Filtered non-LLM models (TTS, whisper, embeddings, rerank) from model registry.
+- **Zombie Process Termination & VRAM Recovery (`serenitydevserver.py`, `start_native_mcp.py`)**:
+  - Terminated 4 orphaned `llama-server.exe` processes, recovering ~14.5 GB RAM and freeing 3.7+ GiB GPU VRAM.
+  - Added `kill_llama_server_processes()` on server start, `unload_llama_server()`, and shutdown routes.
+  - Sanitized experimental turbo cache types (`turbo*_tcq` -> `q4_0`) for `llama-server.exe`.
+  - Fixed port freeing type check (`int(pid) != os.getpid()`) in `start_native_mcp.py`.
+- **VS Code Extension & Webview Robustness (`src/extension.ts`, `package.json`, `.vscodeignore`)**:
+  - Switched `isServerOnline()` to `/health` probe (`28 ms`) with 3s timeout; raised `/api/models` timeout to 8s.
+  - Prioritized active workspace and repo `.venv` in Python interpreter / server script resolution.
+  - Fixed `stopServer` route to `/api/shutdown` and registered trusted Markdown command permissions (`serenity.keepEdit`, `serenity.revertEdit`).
+  - Webview `sendQuery` now ensures server startup, clears status polling intervals in `finally`, and eliminates dropdown option flickering.
+  - Replaced invalid Activity Bar codicon with `serenity_icon.png` in `package.json`.
+  - Pruned `.vscodeignore` payload from 2.28 MB to 576 KB (excluded `.vsix`, heavy images, logs, and dev configs).
+- **Gemma-4 Chat Templating & History Isolation (`serenitydevserver.py`)**:
+  - Replaced invalid `<|turn|>` tokens with official `<turn|>`.
+  - Ensured `StreamingThoughtFilter` never leaks internal thoughts on truncated runs.
+  - Stripped internal thoughts and tool context before saving user turns to `sessions_history`.
+- **Test Suite Isolation (`src/test/test_all_features.py`, `src/test/test_mcp.py`)**:
+  - Isolated configuration and long-term memory to `tempfile` directories during test runs.
+- **Dependency Updates (`package-lock.json`)**:
+  - Updated `@azure/identity` (`4.13.2` -> `4.14.1`) and `@azure/msal-node` (`5.6.0` -> `7.2.3`).
+
 ## Version 1.6.8
 - **Dependency Security & Vulnerability Remediation (`package.json`, `package-lock.json`)**:
   - Pinned and upgraded vulnerable transitive dependencies via overrides: `shell-quote` (1.12.0), `markdown-it` (14.3.3), `fast-uri` (3.1.9), `undici` (7.30.1), `brace-expansion` (5.0.12), and `js-yaml` (4.3.2).

@@ -169,7 +169,7 @@ for path in set(cache_subdirs.values()):
 for env_var, path in cache_subdirs.items():
     os.environ[env_var] = path
 
-LLAMA_SERVER_BASE = "http://localhost:8080"
+LLAMA_SERVER_BASE = "http://127.0.0.1:8080"
 LLAMA_SERVER_URL = f"{LLAMA_SERVER_BASE}/v1/completions"
 LLAMA_SERVER_CHAT_URL = f"{LLAMA_SERVER_BASE}/v1/chat/completions"
 llama_server_process = None
@@ -420,6 +420,24 @@ autoswap_timer_task: Optional[asyncio.Task] = None
 active_models_list: List[str] = []
 model_registry_initialized = False
 model_registry_refresh_lock = asyncio.Lock()
+MODEL_METADATA_CACHE: Dict[Tuple[str, float], Tuple[int, int, int]] = {}
+
+def kill_llama_server_processes():
+    """Terminates any llama-server.exe process holding port 8080 or running orphaned."""
+    try:
+        if sys.platform == "win32":
+            res = subprocess.run("netstat -ano | findstr :8080", shell=True, capture_output=True, text=True)
+            if res.returncode == 0 and res.stdout:
+                for line in res.stdout.strip().splitlines():
+                    parts = line.split()
+                    if len(parts) >= 5 and "LISTENING" in parts:
+                        pid = parts[-1]
+                        if pid != "0" and int(pid) != os.getpid():
+                            subprocess.run(f"taskkill /F /PID {pid}", shell=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.run("taskkill /F /IM llama-server.exe", shell=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception:
+        pass
+
 orchestrator_logs: List[str] = []
 independenttask_count: int = 0  # Tracks concurrent FIM requests
 file_edit_backups: Dict[str, Dict[str, Any]] = {}
@@ -725,6 +743,7 @@ def unload_llama_server():
             llama_server_process = None
     finally:
         active_llama_server_model_name = None
+        kill_llama_server_processes()
 
 def unload_llama_model():
     global active_llama_model, active_llama_model_name
@@ -808,10 +827,13 @@ async def start_llama_server(model_name: str, n_ctx: int, force_reload: bool = F
             
         if os.path.exists(chat_template_path):
             cmd.extend(["--chat-template-file", chat_template_path])
-    if cache_type_k and cache_type_k != "f16":
-        cmd.extend(["--cache-type-k", cache_type_k])
-    if cache_type_v and cache_type_v != "f16":
-        cmd.extend(["--cache-type-v", cache_type_v])
+    # Map experimental / custom turbo cache types to supported llama-server formats
+    server_cache_k = "q4_0" if "turbo" in (cache_type_k or "").lower() else cache_type_k
+    server_cache_v = "q4_0" if "turbo" in (cache_type_v or "").lower() else cache_type_v
+    if server_cache_k and server_cache_k != "f16":
+        cmd.extend(["--cache-type-k", server_cache_k])
+    if server_cache_v and server_cache_v != "f16":
+        cmd.extend(["--cache-type-v", server_cache_v])
         
     if not offload_kqv:
         cmd.append("-nkvo")
@@ -974,7 +996,7 @@ direct_llama_lock = threading.RLock()
 
 async def generate_completion_stream(model_name: str, prompt: str, temperature: float, num_ctx: int, max_tokens: int = -1, stop: Optional[List[str]] = None, min_p: float = 0.05, repeat_penalty: float = 1.05):
     if stop is None:
-        stop = ["<turn|>", "<|turn|>", "<bos>", "<eos>"]
+        stop = ["<turn|>", "<turn|>", "<bos>", "<eos>"]
 
     if llama_cpp_available and "glimmer" not in model_name.lower():
         try:
@@ -1213,7 +1235,7 @@ def get_installed_models() -> List[str]:
                 model_map = json.load(f)
                 for model_name, path in list(model_map.items()):
                     model_name_lower = model_name.lower()
-                    if any(tag in model_name_lower for tag in ['mmproj', 'assistant', 'mtp', 'glimmer', 'gemma-3', 'dflash', 'diffusiongemma']):
+                    if any(tag in model_name_lower for tag in ['mmproj', 'assistant', 'mtp', 'glimmer', 'gemma-3', 'dflash', 'diffusiongemma', 'magpie', 'tts', 'whisper', 'embedding', 'embed', 'rerank']):
                         del model_map[model_name]
                         map_updated = True
                         continue
@@ -1235,7 +1257,7 @@ def get_installed_models() -> List[str]:
                     if f.lower().endswith('.gguf'):
                         name = f[:-5]
                         name_lower = name.lower()
-                        if any(tag in name_lower for tag in ['mmproj', 'assistant', 'mtp', 'glimmer', 'gemma-3', 'dflash', 'diffusiongemma']):
+                        if any(tag in name_lower for tag in ['mmproj', 'assistant', 'mtp', 'glimmer', 'gemma-3', 'dflash', 'diffusiongemma', 'magpie', 'tts', 'whisper', 'embedding', 'embed', 'rerank']):
                             continue
                         abs_path = os.path.abspath(os.path.join(root, f))
                         if name not in models:
@@ -1445,6 +1467,13 @@ def get_model_info(model_name: str):
     """Estimate model info (layers, size, native context length) from local GGUF or fallback to defaults."""
     gguf_path = resolve_gguf_path(model_name)
     if gguf_path and os.path.exists(gguf_path):
+        try:
+            mtime = os.path.getmtime(gguf_path)
+            cache_key = (gguf_path, mtime)
+            if cache_key in MODEL_METADATA_CACHE:
+                return MODEL_METADATA_CACHE[cache_key]
+        except Exception:
+            pass
         size = os.path.getsize(gguf_path)
         layers = None
         ctx_len = None
@@ -1486,7 +1515,12 @@ def get_model_info(model_name: str):
                 layers = 40
             else:
                 layers = 32
-        return layers, size, ctx_len
+        info_res = (layers, size, ctx_len)
+        try:
+            MODEL_METADATA_CACHE[(gguf_path, os.path.getmtime(gguf_path))] = info_res
+        except Exception:
+            pass
+        return info_res
     return 32, int(7e9 * 0.55), None
 
 def calculate_dynamic_gpu_layers(model_name: str, ctx_size: int) -> tuple[int, bool]:
@@ -1576,7 +1610,7 @@ async def resolve_model(target: str) -> str:
 
     # Resolve public role aliases before matching installed model names.
     role_aliases = {
-        "serenity-supervisor": SUPERVISOR_MODEL,
+        "serenity-supervisor": ORCHESTRATOR_TURBO_MODEL,
         "serenity-supervisor-high": SUPERVISOR_HIGH_MODEL,
         "serenity-supervisor-low": SUPERVISOR_LOW_MODEL,
         "custom-model": SUPERVISOR_MODEL,
@@ -2325,11 +2359,12 @@ def extract_instructions(payload: Any) -> str:
 # --- API Endpoints ---
 
 @app.get("/api/models")
-async def get_active_models():
+async def get_active_models(refresh: bool = False):
     """Returns the dynamically discovered local models with accurate context size and capabilities for the VS Code extension."""
     global active_models_list, model_registry_initialized
-    if not model_registry_initialized or not active_models_list:
-        active_models_list = get_installed_models()
+    if refresh or not model_registry_initialized or not active_models_list:
+        loop = asyncio.get_event_loop()
+        active_models_list = await loop.run_in_executor(None, get_installed_models)
         model_registry_initialized = True
 
     def _build_model_entry(m_id: str, display_name: str, family: str, model_target: Optional[str] = None) -> dict:
@@ -2617,9 +2652,10 @@ def _extra_workspace_dirs() -> List[str]:
     # Auto-allow adjacent Serenity workspace paths
     user_home = os.environ.get("USERPROFILE") or os.path.expanduser("~")
     candidates = [
-        os.path.join(user_home, "Documents", "SerenityPC"),
-        os.path.join(user_home, "Documents", "SerenityDev"),
+        os.path.join(user_home, "Desktop", "Hub", "Serenities", "SerenityDev"),
         os.path.join(user_home, "SerenityDev"),
+        os.path.join(user_home, "Documents", "SerenityDev"),
+        os.path.join(user_home, "Documents", "SerenityPC"),
         os.path.join(user_home, "Desktop", "Hub")
     ]
     for c in candidates:
@@ -3763,7 +3799,7 @@ def process_mcp_rpc_message(body: dict) -> tuple[Optional[dict], int]:
                     "code": -32602,
                     "message": res_data.get("error", "Resource read error")
                 }
-            }, 404
+            }, 200
         return {
             "jsonrpc": "2.0",
             "id": req_id,
@@ -3793,7 +3829,7 @@ def process_mcp_rpc_message(body: dict) -> tuple[Optional[dict], int]:
                     "code": -32602,
                     "message": f"Prompt '{prompt_name}' not found"
                 }
-            }, 404
+            }, 200
         return {
             "jsonrpc": "2.0",
             "id": req_id,
@@ -3812,7 +3848,7 @@ def process_mcp_rpc_message(body: dict) -> tuple[Optional[dict], int]:
                 "code": -32601,
                 "message": f"Method '{method}' not found"
             }
-        }, 404
+        }, 200
 
 SSE_HEADERS = {
     "Content-Type": "text/event-stream; charset=utf-8",
@@ -4543,7 +4579,7 @@ class StreamingThoughtFilter:
             "<think>", "<|think|>", "<thought>", "<|thought|>"
         ]
         self.end_tags = [
-            "<channel|>", "<|channel|>", "<|turn|>", "<turn|>",
+            "<channel|>", "<|channel|>", "<turn|>", "<turn|>",
             "</think>", "</|think|>",
             "</thought>", "</|thought|>"
         ]
@@ -4672,11 +4708,9 @@ class StreamingThoughtFilter:
         if self.in_thought:
             cleaned = self.clean_tool_tags(self.buffer).strip()
             self.buffer = ""
-            if not self.has_seen_explicit_thought_tag:
-                return cleaned
-            # If the model finished without closing <channel|>, strip thought markers and return valid text
+            # When inside thought channel, never leak unclosed internal thought text as user content
             synthesized = strip_thought_blocks(cleaned).strip()
-            return synthesized if synthesized else cleaned
+            return synthesized
         flushed = self.clean_tool_tags(self.buffer)
         self.buffer = ""   
         return flushed
@@ -4821,7 +4855,8 @@ User Request: {request.prompt}
                     "W4": W4_MODEL   # Specialized worker
                 }
                 
-                subagent_model = worker_map.get(target, target)
+                subagent_model_raw = worker_map.get(target, target)
+                subagent_model = await resolve_model(subagent_model_raw)
                 subagent_instructions = extract_instructions(parsed_tool.get("arguments_or_instructions", ""))
                 
                 yield {"type": "progress", "text": f"🤖 Delegating subtask to `{target}` ({subagent_model}) [Offload context -> Execute]..."}
@@ -4856,7 +4891,7 @@ User Request: {request.prompt}
                         s_target: str = sub_tool["target"]
                         s_payload = sub_tool.get("arguments_or_instructions", {})
                         s_res = dispatch_tool_call(s_target, s_payload, step_num=sub_loop + 1, workspace_dir=request.workspace_dir)
-                        subagent_prompt += f"\n{sub_raw}\n<|turn|>\n<|turn>user\n[Tool Response]\n{s_res['tool_context']}\n<turn|>\n<|turn>model\n<|channel>thought\n"
+                        subagent_prompt += f"\n{sub_raw}\n<turn|>\n<|turn>user\n[Tool Response]\n{s_res['tool_context']}\n<turn|>\n<|turn>model\n<|channel>thought\n"
                         sub_loop += 1
                     else:
                         break
@@ -4865,7 +4900,7 @@ User Request: {request.prompt}
                 yield {"type": "progress", "text": f"📥 Subagent `{target}` completed. Loading HandoffReport to Supervisor..."}
                 
                 # Load handoff report back into supervisor context
-                current_prompt += f"\n{raw_output}\n<|turn|>\n<|turn>user\n[HandoffReport from {target}]\n{handoff_report}\n<turn|>\n<|turn>model\n<|channel>thought\n"
+                current_prompt += f"\n{raw_output}\n<turn|>\n<|turn>user\n[HandoffReport from {target}]\n{handoff_report}\n<turn|>\n<|turn>model\n<|channel>thought\n"
                 loop_count += 1
                 continue
 
@@ -4886,7 +4921,7 @@ User Request: {request.prompt}
                 if res.get("proof_tag"):
                     yield {"type": "edit_proof", "proof": res.get("proof_tag"), "details": res.get("details", ""), "backup_id": res.get("backup_id")}
 
-                current_prompt += f"\n{raw_output}\n<|turn|>\n<|turn>user\n[System Tool Response]\n{tool_context}\n<|turn|>\n<|turn>model\n<|channel>thought\n"
+                current_prompt += f"\n{raw_output}\n<turn|>\n<|turn>user\n[System Tool Response]\n{tool_context}\n<turn|>\n<|turn>model\n<|channel>thought\n"
                 loop_count += 1
             else:
                 yielded_any = False
@@ -4921,8 +4956,10 @@ User Request: {request.prompt}
     if rem_text:
         yield {"type": "content", "content": rem_text}
 
-    final_text = "".join(accumulated_answer)
-    sessions_history[session_id].append({"prompt": request.prompt, "answer": final_text})
+    # Gemma-4 multi-turn compliance: only save clean user-facing response in chat history, strip thoughts/tools
+    raw_final_text = "".join(accumulated_answer)
+    clean_final_text = clean_thought_and_whitespace(raw_final_text).strip() or strip_thought_blocks(raw_final_text).strip() or raw_final_text
+    sessions_history[session_id].append({"prompt": request.prompt, "answer": clean_final_text})
     yield {"type": "done", "routing": {
         "worker": mapped_model,
         "steps": routing_steps,
@@ -5329,7 +5366,12 @@ def query_nvidia_smi_sync():
 
 @app.get("/api/status")
 async def get_status():
-    installed = get_installed_models()
+    global active_models_list, model_registry_initialized
+    if not model_registry_initialized or not active_models_list:
+        loop = asyncio.get_event_loop()
+        active_models_list = await loop.run_in_executor(None, get_installed_models)
+        model_registry_initialized = True
+    installed = list(active_models_list)
     loaded_vram = []
     if llama_server_process is not None and llama_server_process.poll() is None:
         try:
@@ -5363,12 +5405,12 @@ async def get_status():
 
     targets = [
         {"name": ORCHESTRATOR_TURBO_MODEL, "gguf": "gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf", "dir": None},
-        {"name": SUPERVISOR_HIGH_MODEL, "gguf": "gemma-4-26B_q4_0-it.gguf", "dir": None},
+        {"name": SUPERVISOR_HIGH_MODEL, "gguf": "gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf", "dir": None},
         {"name": SUPERVISOR_LOW_MODEL, "gguf": "gemma-4-E4B-it-qat-UD-Q4_K_XL.gguf", "dir": None},
         {"name": W1_MODEL, "gguf": "Qwen3.8-27B-UD-Q4_K_XL.gguf", "dir": None},
         {"name": W2_MODEL, "gguf": "codegemma-7b-it-f16.gguf", "dir": None},
         {"name": W3_MODEL, "gguf": "gemma-4-E4B-it-Coder.Q4_K_M.gguf", "dir": None},
-        {"name": W4_MODEL, "gguf": "NVIDIA-Nemotron-3.5-Lightning-30B-A3B-MXFP4_MOE.gguf", "dir": None},
+        {"name": W4_MODEL, "gguf": "gemma4-v2-Q4_K_M.gguf", "dir": None},
         {"name": FIM_MODEL, "gguf": "codegemma-2b-f16.gguf", "dir": None}
     ]
 
@@ -6203,18 +6245,6 @@ async def restart_server(background_tasks: BackgroundTasks, request: Optional[Re
     sessions_history.clear()
     
     loop = asyncio.get_event_loop()
-    def unload_all_models():
-        if llama_server_process is None or llama_server_process.poll() is not None:
-            return
-        log_message("[Server] Unloading active models from Llama-Server VRAM...")
-        try:
-            installed = get_installed_models()
-            for m in installed:
-                httpx.post(LLAMA_SERVER_URL, json={"model": m, "keep_alive": 0}, timeout=5)
-            log_message("[Server] Successfully unloaded Llama-Server models.")
-        except Exception as e:
-            log_message(f"[Server] Error unloading Llama-Server models: {e}")
-            
     await loop.run_in_executor(None, unload_all_models)
     
     if request:

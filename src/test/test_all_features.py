@@ -2,6 +2,8 @@ import asyncio
 import os
 import sys
 import unittest
+import tempfile
+import shutil
 
 # Add project root to sys.path
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..")))
@@ -25,6 +27,20 @@ from serenitydevserver import (
 from fastapi import BackgroundTasks
 
 class TestSerenityOverhaul(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.test_dir = tempfile.mkdtemp(prefix="serenity_test_")
+        cls.orig_config_path = serenitydevserver.SERENITY_CONFIG_PATH
+        cls.orig_memory_path = serenitydevserver.MEMORY_STORE_PATH
+        serenitydevserver.SERENITY_CONFIG_PATH = os.path.join(cls.test_dir, "serenity_config.json")
+        serenitydevserver.MEMORY_STORE_PATH = os.path.join(cls.test_dir, "long_term_memory.json")
+
+    @classmethod
+    def tearDownClass(cls):
+        serenitydevserver.SERENITY_CONFIG_PATH = cls.orig_config_path
+        serenitydevserver.MEMORY_STORE_PATH = cls.orig_memory_path
+        shutil.rmtree(cls.test_dir, ignore_errors=True)
+
     def setUp(self):
         LongTermMemoryManager.purge_all()
 

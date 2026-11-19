@@ -54,7 +54,7 @@ def main():
         print("Please ensure you have Node.js and npm installed.")
         sys.exit(1)
     except FileNotFoundError:
-        print("\nError: 'npx' command not found. Please make sure Node.js is installed and in your system PATH.")
+        print("\nError: Build command failed or executable not found. Please ensure Node.js and dependencies are installed.")
         sys.exit(1)
 
 if __name__ == "__main__":

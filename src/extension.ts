@@ -127,7 +127,7 @@ const ASK_URL = `${SERVER_BASE}/ask`;
 function createSafeMarkdown(content: string): vscode.MarkdownString {
     const md = new vscode.MarkdownString(content);
     md.supportHtml = true;
-    md.isTrusted = { enabledCommands: ['serenity.keepChange', 'serenity.rejectChange'] };
+    md.isTrusted = { enabledCommands: ['serenity.keepEdit', 'serenity.revertEdit', 'serenity.keepChange', 'serenity.rejectChange'] };
     return md;
 }
 
@@ -207,6 +207,12 @@ function findPythonInterpreter(context: vscode.ExtensionContext): { pythonPath: 
         }
     }
 
+    const homeDir = process.env.USERPROFILE || process.env.HOME || '';
+    if (homeDir) {
+        candidateDirs.push(path.join(homeDir, 'Desktop', 'Hub', 'Serenities', 'SerenityDev', '.venv'));
+        candidateDirs.push(path.join(homeDir, 'SerenityDev', '.venv'));
+    }
+
     candidateDirs.push(
         path.join(context.extensionPath, '.venv'),
         path.join(context.extensionPath, 'venv')
@@ -225,10 +231,16 @@ function findPythonInterpreter(context: vscode.ExtensionContext): { pythonPath: 
 
 function findServerScript(context: vscode.ExtensionContext): string | undefined {
     const configuredScript = vscode.workspace.getConfiguration('serenitydev').get<string>('serverScript');
-    const candidates = [configuredScript, path.join(context.extensionPath, 'serenitydevserver.py')];
+    const candidates = [configuredScript];
     for (const workspaceFolder of vscode.workspace.workspaceFolders ?? []) {
         candidates.push(path.join(workspaceFolder.uri.fsPath, 'serenitydevserver.py'));
     }
+    const homeDir = process.env.USERPROFILE || process.env.HOME || '';
+    if (homeDir) {
+        candidates.push(path.join(homeDir, 'Desktop', 'Hub', 'Serenities', 'SerenityDev', 'serenitydevserver.py'));
+        candidates.push(path.join(homeDir, 'SerenityDev', 'serenitydevserver.py'));
+    }
+    candidates.push(path.join(context.extensionPath, 'serenitydevserver.py'));
 
     for (const c of candidates) {
         if (c && fs.existsSync(c)) {
@@ -240,7 +252,7 @@ function findServerScript(context: vscode.ExtensionContext): string | undefined 
 
 async function isServerOnline(): Promise<boolean> {
     try {
-        const res = await axios.get(`${API_BASE}/status`, { timeout: 1500 });
+        const res = await axios.get(`${SERVER_BASE}/health`, { timeout: 3000 });
         return res.status === 200;
     } catch {
         return false;
@@ -360,7 +372,7 @@ async function updateStatusBar() {
     if (!statusBarItem || isPolling) { return; }
     isPolling = true;
     try {
-        const response = await axios.get(`${API_BASE}/status`, { timeout: 2500 });
+        const response = await axios.get(`${API_BASE}/status`, { timeout: 5000 });
         const status = response.data?.status;
         const currentModel = response.data?.current_model || 'Supervisor';
         const modelShort = String(currentModel).split('\\').pop()?.split('/').pop()?.replace('.gguf', '') || currentModel;
@@ -500,7 +512,7 @@ export function activate(context: vscode.ExtensionContext) {
         async provideLanguageModelChatInformation(options: any, token: vscode.CancellationToken): Promise<vscode.LanguageModelChatInformation[]> {
             try {
                 if (!(await ensureServerStarted(context))) { return []; }
-                const response = await axios.get(`${API_BASE}/models`, { timeout: 3000 });
+                const response = await axios.get(`${API_BASE}/models`, { timeout: 8000 });
                 if (response.data && Array.isArray(response.data.models)) {
                     return response.data.models
                         .filter((m: any) => m && typeof m.id === 'string' && m.id.length > 0)
@@ -719,7 +731,7 @@ export function activate(context: vscode.ExtensionContext) {
                 serverProcess = undefined;
             }
             try {
-                await axios.post(`${API_BASE}/control/shutdown`, {}, { timeout: 1000 }).catch(() => {});
+                await axios.post(`${API_BASE}/shutdown`, {}, { timeout: 2000 }).catch(() => {});
             } catch { }
             vscode.window.showInformationMessage('🛑 SerenityDev Server stopped.');
             await updateStatusBar();
@@ -1180,8 +1192,10 @@ class SerenityChatProvider implements vscode.WebviewViewProvider {
 
         webviewView.webview.onDidReceiveMessage(async (data: any) => {
             if (data.type === 'sendQuery') {
+                let statusInterval: NodeJS.Timeout | undefined;
                 try {
-                    const statusInterval = setInterval(async () => {
+                    await ensureServerStarted(this._context);
+                    statusInterval = setInterval(async () => {
                         try {
                             const statusRes = await axios.get(`${API_BASE}/status`, { timeout: 1000 });
                             const statusData = statusRes.data;
@@ -1204,20 +1218,21 @@ class SerenityChatProvider implements vscode.WebviewViewProvider {
                     }
                     const response = await axios.post(ASK_URL, postPayload, { timeout: 300000 });
 
-                    clearInterval(statusInterval);
-                    this._view?.webview.postMessage({ type: 'statusDone' });
-
                     this._view?.webview.postMessage({
                         type: 'addResponse',
                         value: response.data.answer,
                         routing: response.data.routing
                     });
                 } catch (err: any) {
-                    this._view?.webview.postMessage({ type: 'statusDone' });
                     this._view?.webview.postMessage({
                         type: 'addError',
                         value: err.message || 'Inference pipeline failure.'
                     });
+                } finally {
+                    if (statusInterval) {
+                        clearInterval(statusInterval);
+                    }
+                    this._view?.webview.postMessage({ type: 'statusDone' });
                 }
             } else if (data.type === 'clearSession') {
                 try {
@@ -1903,15 +1918,22 @@ class SerenityChatProvider implements vscode.WebviewViewProvider {
                             if (modelSelect) {
                                 const available = Array.isArray(globalConfig.available_models) ? globalConfig.available_models : [];
                                 const current = globalConfig.current_model || '';
-                                let html = '';
-                                available.forEach(m => {
-                                    const sel = current && (m === current || current.startsWith(m) || m.startsWith(current)) ? 'selected' : '';
-                                    html += '<option value="' + escapeHtml(m) + '" ' + sel + '>' + escapeHtml(m) + '</option>';
-                                });
-                                if (available.length === 0 && current) {
-                                    html = '<option value="' + escapeHtml(current) + '" selected>' + escapeHtml(current) + '</option>';
+                                const currentOptions = Array.from(modelSelect.options).map(o => o.value).join(',');
+                                const nextOptions = available.join(',');
+                                if (currentOptions !== nextOptions || !modelSelect.value) {
+                                    let html = '';
+                                    available.forEach(m => {
+                                        const sel = current && m === current ? 'selected' : '';
+                                        html += '<option value="' + escapeHtml(m) + '" ' + sel + '>' + escapeHtml(m) + '</option>';
+                                    });
+                                    if (available.length === 0 && current) {
+                                        html = '<option value="' + escapeHtml(current) + '" selected>' + escapeHtml(current) + '</option>';
+                                    }
+                                    modelSelect.innerHTML = html;
                                 }
-                                modelSelect.innerHTML = html;
+                                if (current && modelSelect.value !== current) {
+                                    modelSelect.value = current;
+                                }
                             }
                             if (reasoningSelect && globalConfig.reasoning_strength) {
                                 reasoningSelect.value = globalConfig.reasoning_strength;

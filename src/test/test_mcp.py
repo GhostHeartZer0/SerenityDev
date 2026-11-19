@@ -19,6 +19,19 @@ from serenitydevserver import (
 )
 
 class TestMCPLogic(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        import tempfile
+        cls.test_dir = tempfile.mkdtemp(prefix="serenity_mcp_test_")
+        cls.orig_memory_path = serenitydevserver.MEMORY_STORE_PATH
+        serenitydevserver.MEMORY_STORE_PATH = os.path.join(cls.test_dir, "long_term_memory.json")
+
+    @classmethod
+    def tearDownClass(cls):
+        import shutil
+        serenitydevserver.MEMORY_STORE_PATH = cls.orig_memory_path
+        shutil.rmtree(cls.test_dir, ignore_errors=True)
+
     def setUp(self):
         self.client = TestClient(app)
         LongTermMemoryManager.purge_all()
