@@ -1,6 +1,80 @@
 # Change Log
 All notable changes to the "SerenityDev" extension will be documented in this file.
 
+## Version 1.8.1 (Phase 4 & Finalization — Serenity Ecosystem, Git AI, MiniBoss & Dynamic Tool Authoring)
+- **Gemma-4 Empty-Response Retry & Finalization Gates (`serenity_core/orchestrator/engine.py`, `tests/test_finalization_gates.py`)**: Added one-shot retry with relaxed sampling headroom (`temperature >= 0.4`, `min_p <= 0.02`) on empty model output; added unit gates for real-time `generate_completion_stream` SSE chunking, `arbitrate_fim_vram` VRAM saturation offloading, and `WorkspaceQueue.prune_stale()`.
+- **Packaging, Branding & Hygiene (`package.json`, `ide_build/build_serenityide.py`, `README.md`, `TODO.txt`)**: Synced `package.json` to `1.8.1`, added `--install-starter-pack` and `vsc-extension-quickstart.md` cleanup to `build_serenityide.py`, updated `README.md` for SerenityIDE v1.8.1, and removed stale root `.vsix` files and `Known_Issues&TODO.md`.
+- **Ecosystem Registry & Config Sync (`serenity_core/state.py`, `serenity_core/inference/manager.py`, `serenity_core/api/routes.py`)**: Added `sync_serenitypc_registry()`, `POST /api/config/sync_ecosystem`, `override_tensors` (`-ot`), `schema_version` 4.0.0, and fixed `-nkvo` gating.
+- **Native Git AI & `MiniBoss` Routing (`serenity_core/tools/git_ai.py`, `serenity_core/orchestrator/miniboss.py`, `serenity_core/orchestrator/engine.py`, `src/workbench/gitAi.ts`, `package.json`)**: Added AI commit message, staged diff review, conflict resolution, SCM title bar commands, warm `:8081`/active `:8080` slot routing, and restored `DynamicParamRegistry`/`KVManager` imports.
+- **Dynamic Tool Sandbox & `DiffEditor` HITL Gate (`serenity_core/tools/dynamic_tools.py`, `serenity_core/tools/approval.py`, `serenity_core/tools/parser.py`, `serenity_core/tools/executor.py`, `src/workbench/commandApproval.ts`)**: Wired `propose_dynamic_tool()`, `execute_dynamic_tool()`, `vscode.diff` review + SHA-256 TOCTOU gate, and `/api/dynamic_tools/*` routes.
+- **Tests & Hygiene**: `49 passed` across Phase 0-4 pytest suites, `npm run package` clean, `pre_commit_secret_check.py` clean, `ide_build/build_serenityide.py` bundled; removed untracked root debug scripts.
+
+## Version 1.8.0
+- **Phase 2 — Electron Sidecar & Dual-Slot Inference (`ide_build/serenity_main.mjs`, `serenity_core/inference/manager.py`, `src/workbench/statusBar.ts`)**:
+  - Added Electron main-process ESM wrapper (`serenity-main.js`) with CLI fast-bypass (`--version`), localized `.cache`/`.tmp` routing, `:8002` port probing/fallback, orphan `:8080`/`:8081` `llama-server.exe` reaping, and clean shutdown.
+  - Added dual-slot `:8080` (Primary) + `:8081` (FIM/Embeddings) `llama-server` lifecycle with NVML VRAM arbitration (`arbitrate_fim_vram`), `/v1/embeddings`, GGUF metadata inspector (`inspect_gguf_metadata`), and 3-item status bar telemetry (`statusBar.ts`).
+- **Phase 3 — Native Workbench UI, Diffs, Approvals & Diagnostics (`src/workbench/`, `serenity_core/tools/`, `serenity_core/orchestrator/`)**:
+  - Replaced Autonomy 0–7 / Deep Cook in UX & orchestration with **Permission Levels** (`read_only`, `edit`, `ask_command`, `full_auto`) + optional **5-Stage Workflow** (`Analyze & Plan -> Review & Refine -> Delegate & Execute -> Verify & Modify -> Confirm Tests Pass & Document`), preserving backward-compatible shims.
+  - Added `CommandApprovalBroker` (`serenity_core/tools/approval.py`, `commandApproval.ts`) for modal `Run Once / Always Allow Pattern / Deny` prompts, `DiagnosticsStore` + post-edit verification gate (`tools/diagnostics.py`, `diagnostics.ts`, `get_diagnostics` tool, `workspace://diagnostics` MCP resource), and `CheckpointManager` (`tools/checkpoints.py`) for Git/untracked turn rollback.
+  - Built `inlineEditAndDiff.ts` (`Ctrl+K` / `Ctrl+Shift+K`, `serenity-backup:` `DiffEditor`, CodeLens Accept/Reject/Diff), `terminalWatcher.ts` (`Fix with Serenity`), `contextPills.ts` (`@file`, `@folder`, `@symbol`, `@problems`, `@git`, `@terminal`), `settingsPanel.ts` (`Local AI Settings`), and live token budget meter + `/api/session/{id}/compact`.
+- **Context Ring-Buffer Addon (`serenity_core/context/ring_buffer.py`)**:
+  - Implemented `PinnedFrame` (Tier 0), `ContextRingBuffer` with FIFO `ToolTurn` -> `ToolReceipt` eviction & oscillation circuit-breaking (Tier 1), `TieredScratchpad` (Tier 2), and `--cache-reuse 256` on `llama-server`.
+- **Verification**: `npm run package` clean (`tsc`, `eslint`, `esbuild`), `serenityide.cmd --version` clean (`1.143.17232 x64`), and `pytest` passing (`31 passed` in `test_phase2_phase3.py`, `test_phase0_core.py`, `test_phase1_ide.py`, `test_section3_port.py`, `test_thought_and_tool_parsing.py`).
+
+## Version 1.7.3
+- **Phase 0 Remediation (`serenitydevserver.py`, `serenity_core/`, `src/test/`)**:
+  - Restored clean `serenitydevserver.py` facade & entrypoint (removed unfinished Phase-2 duplicate block, re-exported `serenity_core.state` and stdlib symbols).
+  - Removed broken orphan stubs (`serenity_core/generation_service.py`, `src/serenity_core/`, `src/extension/`, stale root `resources/`).
+  - Wired `WorkspaceQueue` across `/v1/responses` and `/v1/completions`, fixed `/fim` `state.get_attr("resolve_model", resolve_model)` facade lookup, and scoped `kill_llama_server_processes(port=8080)` to the target port PID.
+  - Fixed `package.json` invalid nested `configurationDefaults` in `commands`, removed hardcoded personal paths in `src/extension.ts` (added `SERENITY_PYTHON_PATH` / `SERENITY_SERVER_SCRIPT` & built-in `.venv` discovery), and updated `tsconfig.json` / `.gitignore` / `.vscodeignore`.
+- **Phase 1 VSCodium / SerenityIDE Bootstrap (`ide_build/build_serenityide.py`, `src/test/test_phase1_ide.py`)**:
+  - Added reproducible `ide_build/build_serenityide.py` generating `ide_build/serenityide_product_overlay.json` and `ide_build/open_vsx_starter_pack.json` (`basedpyright`, `ruff`, `clangd`, `open-remote-ssh`, `rust-analyzer`).
+  - Scrubbed Copilot/telemetry keys in `VSCodium-win32-x64-1.143.17232/resources/app/product.json`, applied `SerenityIDE` branding, set Open VSX gallery + `Serenity Apex` default theme, and recomputed `out/` SHA-256 checksums.
+  - Bundled native `serenity-dev` (with `dist/extension.js` + `serenity_core/`) and `theme-serenity` (9 SerenityPC themes) into `VSCodium-win32-x64-1.143.17232/resources/app/extensions/` and `extensions/serenity-dev/`, plus `bin/serenityide.cmd` / `SerenityIDE.cmd` launchers.
+
+## Version 1.7.2
+- **Environment M / SerenityPC Section 3 Port (`serenity_core/`, `themes/`, `src/extension.ts`)**:
+  - **Localized Environment & Network Guard (`serenity_core/state.py`, `serenity_core/security/network_guard.py`)**: Ported `setup_localized_environment()` (`.serenity_cache` temp/CUDA/Triton/pycache hygiene) and socket-level Offline / Air-Gap Mode (`POST /api/security/offline`) blocking external traffic while keeping `127.0.0.1` / `localhost` / `::1` operational.
+  - **Headless Hardware Profile, GGUF Auto-Healer & Telemetry (`serenity_core/hardware.py`, `serenity_core/inference/manager.py`)**: Ported `HardwareProfile`, `SystemMonitor.get_snapshot()`, `enable_fault_debugging()`, `patch_gguf_architecture()`, and `run_auto_detect()` (`POST /api/hardware/auto_detect`); wired GGUF pre-spawn healing and optimal thread count (`-t`) into `start_llama_server()`.
+  - **Model-Family FIM Prompt Templates (`serenity_core/inference/formatting.py`, `serenity_core/api/routes.py`)**: Added `detect_fim_family()`, `format_fim_prompt()`, and `clean_fim_completion()` supporting `codegemma`, `qwen_coder`, `starcoder`, `deepseek_coder`, and `codellama` in `/fim` while preserving inline indentation.
+  - **KVManager, DynamicParamRegistry & Autonomy 0–7 (`serenity_core/orchestrator/`)**: Ported `TriAttentionScorer`, `TurboQuantCache`, `KVManager`, `DynamicParamRegistry`, `AUTONOMY_LEVEL_SPECS` (`0–7` + Deep Cook stages), `IntentProfiler`, and `OrchestrationManager`, enforcing Autonomy `0` read-only and `< 3` no-command gates in `dispatch_tool_call()`.
+  - **Workspace-Indexed `SemanticVault` & `TurboVecIndex` (`serenity_core/tools/semantic_vault.py`, `serenity_core/mcp/server.py`)**: Added SQLite `SemanticVault` + incremental AST/symbol `TurboVecIndex` (`semantic_search` tool, `POST /api/vault/search`, and MCP `workspace://semantic_vault` resource) plus `validate_tool_schema()`.
+  - **Collapsible `ThinkingDisplay` SSE, Quick Settings & SerenityPC Themes (`src/extension.ts`, `themes/`, `package.json`)**: Upgraded webview chat to live SSE streaming (`/ask_stream`) with collapsible `ThinkingDisplay` (`tok/s` + elapsed time badges), fixed `addResponse`/`addError` duplicate/error render bug, added Quick Settings controls (Autonomy `0–7`, Repeat Guard, separate `K`/`V` quant, `Auto-Param`, `Auto-Detect`, `Air-Gap`), enriched status bar telemetry, and packaged all 9 SerenityPC dark color themes (`Apex`, `Obsidian Dark`, `Crystal Cavern`, `Matrix`, `Cecilia`, `Goth`, `Natural`, `Persona`, `Yellow Blacket`).
+- **Verification**: 70/70 `src/test` pytest suite passing (`test_section3_port.py` added), `pre_commit_secret_check.py` clean, and `build_extension.py` packaging passing (`SerenityDev-1.7.2.vsix`).
+
+## Version 1.7.1
+- **SerenityCore Modularization (`serenity_core/`, `serenitydevserver.py`)**:
+  - Split `serenitydevserver.py` into `serenity_core/` (`state.py`, `security/`, `inference/`, `orchestrator/`, `tools/`, `mcp/`, `api/`) while preserving `serenitydevserver.py` as a thin backward-compatible entrypoint and facade.
+- **Out-of-Process Inference, Watchdog & `-fa` Gating (`serenity_core/inference/manager.py`)**:
+  - Removed in-process `llama_cpp.Llama` execution from streaming/preload paths; all inference now runs out-of-process via `llama-server` (with `python -m llama_cpp.server` subprocess fallback).
+  - Gated `-fa` (`on` / `off`) and `--cache-type-k`/`--cache-type-v` on `offload_kqv` (passing `-nkvo` when KV cache is pinned to RAM).
+  - Added 3-step fault-classifier fallback (`GGML_ASSERT` / OOM / CPU fallback) with `.serenity_cache/model_compat.json` profile caching, 5s `_llama_watchdog_loop` health monitor, and config/env resolution replacing hardcoded personal paths.
+- **WorkspaceQueue & FIM Hardening (`serenity_core/orchestrator/queue.py`, `serenity_core/api/routes.py`, `src/extension.ts`)**:
+  - Wired per-workspace `WorkspaceQueue` async bucket serialization across `/ask_stream`, `/ask`, `/v1/chat/completions`, and `/fim`, plus `GET /api/queue/status` and `/api/status` queue telemetry.
+  - Added `/fim` single-slot VRAM non-eviction guard, 300 ms debounce, 150-up/50-down bounded cursor window, and `workspace_dir` payload in `src/extension.ts`.
+- **Security, Key Rotation & Test Isolation (`serenity_core/security/`, `start_native_mcp.py`, `pre_commit_secret_check.py`, `src/test/`)**:
+  - Restricted `CORSMiddleware` to `vscode-webview://`, `localhost`, and `127.0.0.1`; enforced Bearer/PQC authentication on non-localhost requests in `PQCEnforcementMiddleware`.
+  - Added query-token redaction in `TokenRedactingAccessFilter` and `log_message()`, rotated `LOCAL_API_KEY` and `SERENITY_MCP_TOKEN`, relocated MCP TLS certs to `.serenity_cache/certs/`, removed leaked root certs/logs, and hardened `pre_commit_secret_check.py` and `.vscodeignore`.
+  - Added `src/test/test_phase0_core.py` and isolated `src/test/test_controls.py` config/memory paths to temporary directories.
+
+## Version 1.7.0
+- **Thought Isolation & Tool Parser Hardening (`serenitydevserver.py`)**:
+  - Added `extract_thought_and_visible()` and updated `strip_thought_blocks()` to strip pre-filled thought channels (`<channel|>`, `</think>`, `</thought>`) and unclosed trailing thought blocks without leaking reasoning to the tool parser or response stream.
+  - Removed raw-text JSON pre-pass and loose prose regex in `extract_json()`; enforced registered tool allowlist (`_is_registered_tool`, `normalize_tool_target`) in `normalize_tool_action()` and `_parse_python_func_call()`.
+  - Updated `StreamingThoughtFilter` to emit dedicated `{"type": "thought", "content": ...}` events, hold back incomplete fenced tool blocks, and never leak truncated thoughts into `content`.
+- **Loop Breaker, Context Compaction & Grounded Prompts (`serenitydevserver.py`)**:
+  - Added `canonical_tool_fingerprint()`, `ToolRepeatTracker` (`repeat_detection`: `hyper | lazy | off` in `/api/config` & `/api/status`), `CircuitBreaker` 3-error trip, `truncate_tool_output()`, and token-budget `trim_context_tool_pairs()` across `run_orchestration()` and subagent loops.
+  - Added `build_workspace_snapshot()`, expanded `PYTHON_TOOL_STUBS` (including memory tools + `get_workspace_overview`), and added dynamic `build_supervisor_prompt()`.
+  - Added `detect_model_family()`, `get_stop_tokens()`, and `format_chat_prompt()` supporting Gemma-4, Gemma-2/3, Llama-3, and ChatML/Qwen3/DeepSeek/Nemotron/Olmo/Phi-4.
+- **VS Code & Antigravity Integration (`src/extension.ts`, `serenitydevserver.py`, `package.json`)**:
+  - Updated `provideLanguageModelChatResponse()` to parse/emit `LanguageModelToolCallPart` and `LanguageModelToolResultPart`, forward `options.tools`, and run `stateless: true`.
+  - Enriched `@serenity` with active editor selection/cursor window, `request.references`, diagnostics, explicit `mode`, and `/clear` session reset (`DELETE /api/session/native_chat`).
+  - Unified `/v1/chat/completions` (`stream=False` double-wrapping fix + OpenAI `tools`/`tool_calls` support) and `run_orchestration()` live token/thought streaming.
+  - Tracked MCP `roots` / `rootUri` on `initialize` and `notifications/roots/list_changed`, added `get_workspace_overview` + `list_directory(depth)` + `workspace_dir` schemas, and hardened `run_command` (`-EncodedCommand` on Windows, `/bin/bash -lc` on POSIX).
+  - Replaced `httpx.AsyncClient(timeout=60)` with `httpx.Timeout(connect=10.0, read=None, write=30.0, pool=10.0)` and cleaned up `package.json` webview icon descriptor.
+- **Automated Regression Suite (`src/test/`)**:
+  - Added `test_thought_and_tool_parsing.py`, `test_loop_breaker.py`, and `test_openai_and_mcp.py`; aligned `test_mcp.py` JSON-RPC HTTP 200 status assertions (51/51 Python tests passing, `npm run package` passing).
+
 ## Version 1.6.9
 - **Latency & Cache Optimization (`serenitydevserver.py`)**:
   - Added in-memory `MODEL_METADATA_CACHE` keyed by `(path, mtime)` to avoid recursive disk and GGUF header rereads.

@@ -2,7 +2,7 @@
   "name": "SerenityDev",
   "displayName": "Serenity Dev",
   "description": "Local Python Agent interface running on llama.cpp with llama-server backend.",
-  "version": "1.6.0",
+  "version": "1.8.1",
   "publisher": "GhostHeartZer0",
   "repository": {
     "type": "git",
@@ -16,7 +16,9 @@
   "categories": [
     "Other"
   ],
-  "activationEvents": [],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
   "main": "./dist/extension.js",
   "contributes": {
     "chatParticipants": [
@@ -40,6 +42,10 @@
           {
             "name": "agent",
             "description": "Autonomous multi-agent execution on an as-needed basis"
+          },
+          {
+            "name": "clear",
+            "description": "Clear the current SerenityDev chat session history"
           }
         ]
       }
@@ -64,8 +70,7 @@
         {
           "type": "webview",
           "id": "serenity.chatView",
-          "name": "SerenityDev",
-          "icon": "$(comment)"
+          "name": "SerenityDev"
         }
       ]
     },
@@ -145,6 +150,133 @@
       {
         "command": "serenity.addModelFolder",
         "title": "Serenity: Add Custom GGUF Model Folder"
+      },
+      {
+        "command": "serenity.autoDetectHardware",
+        "title": "Serenity: Auto-Detect Hardware & Optimal GPU/KV Settings"
+      },
+      {
+        "command": "serenity.toggleOfflineMode",
+        "title": "Serenity: Toggle Offline / Air-Gap Mode"
+      },
+      {
+        "command": "serenity.setAutonomyLevel",
+        "title": "Serenity: Set Autonomy Level (0-7)"
+      },
+      {
+        "command": "serenity.setRepeatDetection",
+        "title": "Serenity: Set Repeat Detection Mode (Lazy/Hyper/Off)"
+      },
+      {
+        "command": "serenity.setPermissionLevel",
+        "title": "Serenity: Set Permission Level (Read-Only / Edit / Ask-Cmd / Full Auto)"
+      },
+      {
+        "command": "serenity.toggleWorkflow",
+        "title": "Serenity: Toggle Optional 5-Stage Workflow"
+      },
+      {
+        "command": "serenity.inlineEdit",
+        "title": "Serenity: Inline Edit (Ctrl+K)"
+      },
+      {
+        "command": "serenity.reviewEditDiff",
+        "title": "Serenity: Review Edit in Native Diff Editor"
+      },
+      {
+        "command": "serenity.restoreCheckpoint",
+        "title": "Serenity: Restore Pre-Edit Checkpoint"
+      },
+      {
+        "command": "serenity.fixTerminalError",
+        "title": "Serenity: Fix Terminal Error"
+      },
+      {
+        "command": "serenity.openSettings",
+        "title": "Serenity: Open Local AI Settings"
+      },
+      {
+        "command": "serenity.gitGenerateCommitMessage",
+        "title": "Serenity: Generate Commit Message",
+        "icon": "$(sparkle)"
+      },
+      {
+        "command": "serenity.gitReviewStagedDiff",
+        "title": "Serenity: Review Staged Diff"
+      },
+      {
+        "command": "serenity.gitResolveMergeConflict",
+        "title": "Serenity: Resolve Merge Conflict"
+      }
+    ],
+    "menus": {
+      "scm/title": [
+        {
+          "command": "serenity.gitGenerateCommitMessage",
+          "when": "scmProvider == git",
+          "group": "navigation"
+        }
+      ]
+    },
+    "keybindings": [
+      {
+        "command": "serenity.inlineEdit",
+        "key": "ctrl+k",
+        "mac": "cmd+k",
+        "when": "editorTextFocus && editorHasSelection"
+      },
+      {
+        "command": "serenity.inlineEdit",
+        "key": "ctrl+shift+k",
+        "mac": "cmd+shift+k",
+        "when": "editorTextFocus"
+      }
+    ],
+    "themes": [
+      {
+        "label": "Serenity Apex",
+        "uiTheme": "vs-dark",
+        "path": "./themes/serenity-apex-color-theme.json"
+      },
+      {
+        "label": "Serenity Obsidian Dark",
+        "uiTheme": "vs-dark",
+        "path": "./themes/serenity-obsidian-dark-color-theme.json"
+      },
+      {
+        "label": "Serenity Crystal Cavern",
+        "uiTheme": "vs-dark",
+        "path": "./themes/serenity-crystal-cavern-color-theme.json"
+      },
+      {
+        "label": "Serenity Matrix",
+        "uiTheme": "vs-dark",
+        "path": "./themes/serenity-matrix-color-theme.json"
+      },
+      {
+        "label": "Serenity Cecilia",
+        "uiTheme": "vs-dark",
+        "path": "./themes/serenity-cecilia-color-theme.json"
+      },
+      {
+        "label": "Serenity Goth",
+        "uiTheme": "vs-dark",
+        "path": "./themes/serenity-goth-color-theme.json"
+      },
+      {
+        "label": "Serenity Natural",
+        "uiTheme": "vs-dark",
+        "path": "./themes/serenity-natural-color-theme.json"
+      },
+      {
+        "label": "Serenity Persona",
+        "uiTheme": "vs-dark",
+        "path": "./themes/serenity-persona-color-theme.json"
+      },
+      {
+        "label": "Serenity Yellow Blacket",
+        "uiTheme": "vs-dark",
+        "path": "./themes/serenity-yellow-blacket-color-theme.json"
       }
     ],
     "configuration": {

@@ -1,10 +1,53 @@
-Created At: 2026-07-17T20:37:54Z
-Last Updated: 2026-10-13T16:00:00Z
-File Path: `file:///c:/Users/ccrg6/Desktop/Hub/Serenities/SerenityDev/TODO.txt`
+[DONE] Permission Levels & Optional 5-Stage Workflow (replaced 0-7 / Deep Cook in UX & orchestration):
+- Implemented `read_only`, `edit`, `ask_command`, `full_auto` + optional 5-stage workflow (`Analyze & Plan -> Review & Refine -> Delegate & Execute -> Verify & Modify -> Confirm Tests Pass & Document`) with backward-compatible `get_autonomy_spec` shims. [Done]
 
 =========================================
 ACTIVE TODO ITEMS & PRIORITIES
 =========================================
+
+[DONE] SerenityIDE Phase 2, Phase 3 & Context Ring-Buffer Addon (v1.8.0):
+- Phase 2: Electron main-process sidecar (`ide_build/serenity_main.mjs`), dual-slot `:8080`/`:8081` `llama-server` with NVML VRAM arbitration (`arbitrate_fim_vram`), GGUF metadata inspector (`inspect_gguf_metadata`), `/v1/embeddings`, and 3-item status bar telemetry (`statusBar.ts`).
+- Phase 3: Modular `src/workbench/` suite (`inlineEditAndDiff.ts` `Ctrl+K` + native `DiffEditor` + CodeLens, `diagnostics.ts` LSP sync + post-edit verification gate, `terminalWatcher.ts` `"Fix with Serenity"`, `commandApproval.ts` modal broker, `contextPills.ts` `@file`/`@folder`/`@symbol`/`@problems`/`@git`/`@terminal`, `settingsPanel.ts` Local AI Settings, `CheckpointManager` Git rollback, live token budget meter + `/api/session/{id}/compact`).
+- Context Ring-Buffer Addon: `serenity_core/context/ring_buffer.py` (`PinnedFrame`, `ContextRingBuffer`, `TieredScratchpad`, `ToolTurn`/`ToolReceipt`, oscillation guard) + `--cache-reuse 256` in `llama-server`. [Done]
+
+[HUMAN VERIFICATION] SerenityIDE Phase 2 & 3 GUI Smoke Test (v1.8.0):
+- Launch `VSCodium-win32-x64-1.143.17232\SerenityIDE.cmd`: confirm Electron sidecar starts `:8002` cleanly and reaps on exit.
+- Test `Ctrl+K` Inline Edit + `Open Native Diff` + CodeLens Accept/Reject + `Rollback Turn` checkpoint.
+- Trigger non-zero terminal command exit and confirm `"Fix with Serenity"` notification; trigger non-allowlisted command under `Ask Before Commands` and confirm approval modal.
+- Open `Serenity: Open Local AI Settings` and verify Role Matrix, GGUF Inspector table, Permission Levels, and 5-Stage Workflow toggle.
+
+[DONE] SerenityIDE Section 3 (Environment M Port) & Model-Family FIM Templates (v1.7.2):
+- Ported localized environment (`setup_localized_environment`), `network_guard` Air-Gap Mode (`POST /api/security/offline`), headless `HardwareProfile`, `SystemMonitor`, `enable_fault_debugging`, `patch_gguf_architecture`, and `run_auto_detect` (`POST /api/hardware/auto_detect`).
+- Implemented model-family FIM templates (`codegemma`, `qwen_coder`, `starcoder`, `deepseek_coder`, `codellama`) in `format_fim_prompt()` and `/fim`.
+- Ported `KVManager` (`TriAttentionScorer`, `TurboQuantCache`), `DynamicParamRegistry`, `AUTONOMY_LEVEL_SPECS` (`0-7`), `OrchestrationManager`, and workspace-indexed `SemanticVault` + `TurboVecIndex` (`semantic_search` tool + `workspace://semantic_vault` MCP resource + `validate_tool_schema`).
+- Fixed `src/extension.ts` `addResponse`/`addError` render bug, upgraded webview to live SSE `ThinkingDisplay` (`tok/s` + elapsed badge), added Quick Settings (Autonomy `0-7`, Repeat Guard, separate `K`/`V`, `Auto-Param`, `Auto-Detect`, `Air-Gap`), and packaged all 9 SerenityPC color themes. [Done]
+
+[HUMAN VERIFICATION] Section 3 UI & Theme Smoke Test (v1.7.2):
+- Install `SerenityDev-1.7.2.vsix`, switch between `Serenity Apex` / `Serenity Obsidian Dark` / `Serenity Crystal Cavern` themes, and verify live SSE `ThinkingDisplay` drawer + `Auto-Detect` + `Air-Gap` buttons in sidebar webview.
+
+[DONE] SerenityIDE Phase 0 — Stabilize, Secure & Modularize SerenityCore (v1.7.1):
+- Modularized `serenitydevserver.py` into `serenity_core/` (`state.py`, `security/`, `inference/`, `orchestrator/`, `tools/`, `mcp/`, `api/`) with backward-compatible facade.
+- Moved inference out-of-process to `llama-server` (with `llama_cpp.server` subprocess fallback), gated `-fa` & `--cache-type-k/v` on `offload_kqv`, added 3-step fault-classifier fallback + 5s watchdog, and removed hardcoded personal paths.
+- Wired `WorkspaceQueue` across `/ask_stream`, `/ask`, `/v1/chat/completions`, `/fim`, and added 300 ms debounce + 150-up/50-down bounded cursor window + VRAM non-eviction guard.
+- Tightened CORS (`vscode-webview://`, `localhost`, `127.0.0.1`), enforced non-localhost Bearer/PQC auth, redacted query tokens in logs, rotated `LOCAL_API_KEY` & `SERENITY_MCP_TOKEN`, relocated certs to `.serenity_cache/certs/`, and added `test_phase0_core.py` + `test_controls.py` isolation. [Done]
+
+[DONE] FIM Model-Family Prompt Templates:
+- Added model-aware FIM prompt tags (`codegemma`, `qwen_coder`, `starcoder`, `deepseek_coder`, `codellama`) in `serenity_core/inference/formatting.py`. [Done]
+
+[DONE] SerenityIDE Phase 0 + Phase 1 — Remediation, VSCodium Bootstrap & Native Bundling (v1.7.3):
+- Remediated `serenitydevserver.py` facade, `/fim` `resolve_model` facade lookup, `WorkspaceQueue` on `/v1/responses` & `/v1/completions`, port-scoped `kill_llama_server_processes()`, `package.json` command schema, `src/extension.ts` path cleanup, `tsconfig.json` / `.gitignore` / `.vscodeignore`, and deleted broken orphan stubs.
+- Added `ide_build/build_serenityide.py` to scrub `product.json` (zero Copilot/telemetry, Open VSX gallery, `SerenityIDE` branding, recomputed `out/` checksums), bundle native `serenity-dev` + `theme-serenity` (9 SerenityPC themes), and generate `bin/serenityide.cmd` + `SerenityIDE.cmd`. [Done]
+
+[HUMAN VERIFICATION] SerenityIDE Phase 1 GUI Smoke Test (v1.7.3):
+- Launch `VSCodium-win32-x64-1.143.17232\SerenityIDE.cmd`, confirm `SerenityIDE` window title, `Serenity Apex` default theme, zero Copilot/telemetry prompts, and active `SerenityDev` sidebar without VSIX installation.
+
+[DONE] SerenityIDE Roadmap Phase 4 (v1.8.1):
+- Synced `S:\LLM` / SerenityPC registry (`sync_serenitypc_registry`, `/api/config/sync_ecosystem`), wired `SemanticVault` + `TurboVecIndex`, native Git AI workflows + `MiniBoss` `:8081`/`:8080` routing, sandboxed Dynamic Tool Authoring with `DiffEditor` HITL approval, and full `49 passed` Phase 0–4 pytest gate. [Done]
+
+[HUMAN VERIFICATION] SerenityIDE Phase 4 GUI & Live Judge GGUF:
+- Launch `VSCodium-win32-x64-1.143.17232\SerenityIDE.cmd`: stage a file and test SCM `Serenity: Generate Commit Message`, `Review Staged Diff`, and `Resolve Merge Conflict`.
+- Propose a dynamic tool and verify `vscode.diff` opens before `Approve & Register / Deny` modal.
+- Optional: Re-grade `D:\app backup\SerenityPC v1.9.0\benchmarks\wringer\benchmark_reports\gemma-4-E2B-it-qat-UD-Q2_K_XL.gguf_report.md` with a dedicated Wringer Judge GGUF when GPU/RAM allows (automated gate uses Heuristic Fallback `5.0` to keep RAM clear).
 
 [DONE] Diagnostic Scan & Extension Fixes (v1.6.9):
 - Server Latency & Model Cache: Cached model info with (path, mtime); eliminated repeated recursive disk scans; /api/status dropped from 3575ms to 31ms; /api/models dropped from 11000ms to 11ms.
@@ -79,27 +122,19 @@ ACTIVE TODO ITEMS & PRIORITIES
 - Added `resources/list` and `resources/read` handlers to `/mcp` router in `serenitydevserver.py`.
 - Exposed `workspace://files` (JSON file tree) and `workspace://git_status` (working tree diff/status) for real-time diffs and file structures to connected MCP clients. [Done]
 
-[ACTIVE] Overhaul Repeat Handling / Tool Call Loop Detection:
-- Implement repeat detection toggle `[hyper, lazy, off]` so repetitive search/tool patterns (e.g. multi-query search, file discovery) proceed without false duplicate interception.
+[DONE] Overhaul Repeat Handling / Tool Call Loop Detection (v1.7.0):
+- Implemented `repeat_detection` toggle (`hyper`, `lazy`, `off`) via `/api/config`, canonical call fingerprinting (`canonical_tool_fingerprint`), `ToolRepeatTracker`, `CircuitBreaker` 3-error trip, and `trim_context_tool_pairs()` 75% budget compaction. [Done]
 
-[ACTIVE] Model Roles & Agent Architecture:
-- Explicitly assign `Agent` role to newly detected/selected models, reserving `Worker` role strictly for Supervisor / Orchestrator delegation.
-- Build / refine new Orchestrator mode ("MiniBoss") with lightweight routing.
+[HUMAN VERIFICATION] End-to-End IDE Smoke Tests (v1.7.0):
+- VS Code `@serenity` with `#file` reference + `/clear` command reset.
+- VS Code LM Picker multi-turn conversation & `LanguageModelToolCallPart` round-trip (verify linear token growth).
+- Antigravity MCP live session: `tools/list`, `resources/read` (`workspace://files`, `workspace://git_status`), and `tools/call` (`grep_search`, `read_file`, `replace_string_in_file`) in active project root.
 
-[ACTIVE] Streaming & Prompt Queue Optimization:
-- Verify `generate_completion_stream` yields real-time streaming chunks across worker drafts and refinement.
-- Implement workspace-specific buckets for prompt queue decongestion and stale request clearing.
-- Add auto-parameter adjustment mode in `serenitydevserver.py` (temporary dynamic temperature/sampler adjustment per task type without overriding base user persona).
-
-[ACTIVE] Model Parameter Tuning & Evaluation:
-- Benchmark Gemma-4 coding performance, context retention, and parameter configurations (`temperature`, `top_p`, `min_p`, sampling headroom) to eliminate response skipping.
-- Review FIM handling and dynamic offloading under high VRAM saturation.
-
-[ACTIVE] Project Maintenance & Releases:
-- Fix VS Code extension icon asset packaging.
-- Add git commands / workspace actions to integration harness.
-- [DONE] Update `README.md` and verify `LICENSE.md`.
-Alow the orchestrator and supervisors to write tools if needed, and always ask user for review.
+[DONE] SerenityIDE v1.8.1 Finalization (Sampling Retry, Packaging & Hygiene):
+- Implemented Gemma-4 empty/skipped response retry with adjusted sampling headroom (`temperature >= 0.4`, `min_p <= 0.02`) in `serenity_core/orchestrator/engine.py`.
+- Added and verified `tests/test_finalization_gates.py` (real-time `generate_completion_stream` SSE chunking, Gemma-4 empty-response retry, `arbitrate_fim_vram` VRAM saturation offloading, and `WorkspaceQueue.prune_stale()`).
+- Synced `package.json` (`1.8.1`), added `--install-starter-pack` & `vsc-extension-quickstart.md` cleanup to `ide_build/build_serenityide.py`, updated `README.md`, and removed stale `.vsix` bundles and `Known_Issues&TODO.md`.
+- Implemented Git AI workspace actions (`serenity_core/tools/git_ai.py`, `src/workbench/gitAi.ts`) and sandboxed Dynamic Tool Authoring with mandatory user `DiffEditor` review (`serenity_core/tools/dynamic_tools.py`). [Done]
 
 =========================================
 NOTE ITEMS & EVOLVING CONSIDERATIONS

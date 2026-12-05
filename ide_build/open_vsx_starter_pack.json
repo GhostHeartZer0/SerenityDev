@@ -1,0 +1,25 @@
+{
+  "gallery": "https://open-vsx.org",
+  "extensions": [
+    {
+      "id": "detachhead.basedpyright",
+      "role": "default_starter_pack"
+    },
+    {
+      "id": "charliermarsh.ruff",
+      "role": "default_starter_pack"
+    },
+    {
+      "id": "llvm-vs-code-extensions.vscode-clangd",
+      "role": "default_starter_pack"
+    },
+    {
+      "id": "jeanp413.open-remote-ssh",
+      "role": "default_starter_pack"
+    },
+    {
+      "id": "rust-lang.rust-analyzer",
+      "role": "default_starter_pack"
+    }
+  ]
+}

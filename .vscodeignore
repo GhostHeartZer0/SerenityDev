@@ -15,6 +15,8 @@ vsc-extension-quickstart.md
 serenitydev-0.0.1/**
 models/**
 __pycache__/**
+**/__pycache__/**
+**/*.pyc
 .env
 .venv/**
 scratch/**
@@ -44,3 +46,9 @@ encrypt_key.py
 config_guard.py
 setup.py
 Pyproject.toml
+serenitydev_upgrade_plan.md
+serenityide_master_plan.md
+VSCodium-*/**
+extensions/**
+resources/**
+ide_build/**

@@ -23,6 +23,7 @@ from datetime import datetime, timedelta, timezone
 import ipaddress
 
 from serenitydevserver import SerenityKeyVault
+from serenity_core.security.vault import get_expected_mcp_token, unlock_env_secret
 
 def free_port(port: int):
     """Frees specified port if occupied by a zombie process on Windows."""
@@ -73,13 +74,20 @@ def get_all_local_ips() -> list[str]:
             pass
     return valid_ips
 
+_DEFAULT_CERTS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".serenity_cache", "certs")
+
+
 def ensure_pqc_root_ca_and_cert(
-    ca_cert_path: str = "rootCA.pem",
-    ca_key_path: str = "rootCA.key",
-    cert_path: str = "cert.pem",
-    key_path: str = "cert.key"
+    ca_cert_path: str = os.path.join(_DEFAULT_CERTS_DIR, "rootCA.pem"),
+    ca_key_path: str = os.path.join(_DEFAULT_CERTS_DIR, "rootCA.key"),
+    cert_path: str = os.path.join(_DEFAULT_CERTS_DIR, "cert.pem"),
+    key_path: str = os.path.join(_DEFAULT_CERTS_DIR, "cert.key"),
 ):
     """Generates PQC-bound Local Root CA and signed Leaf Certificate for Android trust."""
+    for p in (ca_cert_path, ca_key_path, cert_path, key_path):
+        parent = os.path.dirname(p)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
     force_regen = os.environ.get("REGENERATE_MCP_CERTS", "false").lower() in ("true", "1", "yes")
     if not force_regen and os.path.exists(ca_cert_path) and os.path.exists(cert_path) and os.path.exists(key_path):
         return ca_cert_path, cert_path, key_path
@@ -274,9 +282,9 @@ def main():
     local_ip = get_local_ip()
     ca_cert_path, cert_path, key_path = ensure_pqc_root_ca_and_cert()
 
-    token = os.environ.get("SERENITY_MCP_TOKEN")
-    if not token:
-        token = SerenityKeyVault.get_machine_entropy().hex()[:32]
+    raw_token = os.environ.get("SERENITY_MCP_TOKEN", "").strip()
+    token = unlock_env_secret(raw_token) if raw_token else get_expected_mcp_token()
+    if not raw_token:
         os.environ["SERENITY_MCP_TOKEN"] = token
 
     # Spin up CA download server on port 8089

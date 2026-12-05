@@ -3,11 +3,32 @@ import sys
 import os
 import json
 import shutil
+import re
+
+def sync_version_from_changelog(workspace_dir):
+    changelog_path = os.path.join(workspace_dir, "CHANGELOG.md")
+    pkg_path = os.path.join(workspace_dir, "package.json")
+    if not (os.path.isfile(changelog_path) and os.path.isfile(pkg_path)):
+        return
+    with open(changelog_path, "r", encoding="utf-8") as f:
+        match = re.search(r"^##\s+Version\s+(\d+\.\d+\.\d+)", f.read(), re.MULTILINE)
+    if not match:
+        return
+    latest_version = match.group(1)
+    with open(pkg_path, "r", encoding="utf-8") as f:
+        pkg = json.load(f)
+    if pkg.get("version") != latest_version:
+        pkg["version"] = latest_version
+        with open(pkg_path, "w", encoding="utf-8") as f:
+            json.dump(pkg, f, indent=2)
+            f.write("\n")
+        print(f"Synced package.json version to {latest_version} from CHANGELOG.md")
 
 def main():
     print("Starting build process for SerenityDev extension...")
     workspace_dir = os.path.dirname(os.path.abspath(__file__))
     os.chdir(workspace_dir)
+    sync_version_from_changelog(workspace_dir)
 
     try:
         print("Compiling extension entrypoint via 'npm run package'...")

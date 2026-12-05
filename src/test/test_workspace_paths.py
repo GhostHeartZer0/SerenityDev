@@ -3,6 +3,7 @@ import unittest
 import os
 import tempfile
 import shutil
+import serenitydevserver
 from serenitydevserver import (
     resolve_workspace_path,
     get_primary_workspace_dir,
@@ -12,12 +13,15 @@ from serenitydevserver import (
 
 class TestWorkspacePaths(unittest.TestCase):
     def setUp(self):
+        self.orig_autonomy = serenitydevserver.autonomy_level
+        serenitydevserver.set_attr("autonomy_level", 3)
         self.temp_ws = tempfile.mkdtemp(prefix="serenity_test_ws_")
         self.test_file = os.path.join(self.temp_ws, "sample.py")
         with open(self.test_file, "w", encoding="utf-8") as f:
             f.write("def sample():\n    return 42\n")
 
     def tearDown(self):
+        serenitydevserver.set_attr("autonomy_level", self.orig_autonomy)
         shutil.rmtree(self.temp_ws, ignore_errors=True)
 
     def test_get_primary_workspace_dir_from_request(self):

@@ -7,72 +7,17 @@ import * as cp from 'child_process';
 import * as path from 'path';
 import * as fs from 'fs';
 import { randomBytes } from 'crypto';
+import { API_BASE, SERVER_BASE, SERVER_HOST, SERVER_PORT, workbenchHttp } from './workbench/httpClient.js';
+import { SerenityStatusBarController } from './workbench/statusBar.js';
+import { registerDiagnosticsSync } from './workbench/diagnostics.js';
+import { registerTerminalWatcher } from './workbench/terminalWatcher.js';
+import { handleCommandApprovalRequest, registerApprovalPoller } from './workbench/commandApproval.js';
+import { clearPendingEditByBackup, registerInlineEditAndDiff, trackPendingEdit } from './workbench/inlineEditAndDiff.js';
+import { resolveContextPills } from './workbench/contextPills.js';
+import { registerSettingsPanel } from './workbench/settingsPanel.js';
+import { registerGitAiCommands } from './workbench/gitAi.js';
 
-// --- SERENITY SAFE HTTP SHIM (Replaces axios) ---
-function serenityHttp<T = any>(method: string, url: string, body?: unknown, timeoutMs = 5000, signal?: AbortSignal): Promise<{ status: number; data: T }> {
-    return new Promise((resolve, reject) => {
-        let settled = false;
-        const u = new URL(url);
-        const payload = body === undefined ? undefined : JSON.stringify(body);
-        const authToken = process.env.SERENITY_MCP_TOKEN || vscode.workspace.getConfiguration('serenitydev').get<string>('mcpToken')?.trim();
-        const req = http.request({
-            hostname: u.hostname,
-            port: Number(u.port || 80),
-            path: `${u.pathname}${u.search}`,
-            method,
-            headers: {
-                'Content-Type': 'application/json',
-                ...(authToken ? { 'Authorization': `Bearer ${authToken}` } : {}),
-                ...(payload ? { 'Content-Length': Buffer.byteLength(payload) } : {})
-            }
-        }, (res) => {
-            const chunks: Buffer[] = [];
-            res.on('data', (c) => chunks.push(c));
-            res.on('end', () => {
-                if (settled) { return; }
-                settled = true;
-                const raw = Buffer.concat(chunks).toString('utf8');
-                let data: any = raw;
-                try { if (raw.length > 0) { data = JSON.parse(raw); } } catch { /* ignore parse errors */ }
-                resolve({ status: res.statusCode || 0, data });
-            });
-        });
-        const timer = setTimeout(() => {
-            if (!settled) {
-                settled = true;
-                const error = new Error(`SerenityDev HTTP timeout after ${timeoutMs}ms`);
-                req.destroy(error);
-                reject(error);
-            }
-        }, timeoutMs);
-        const onAbort = () => {
-            if (!settled) {
-                settled = true;
-                const error = new Error('SerenityDev request aborted');
-                req.destroy(error);
-                reject(error);
-            }
-        };
-        if (signal) {
-            if (signal.aborted) {
-                onAbort();
-            } else {
-                signal.addEventListener('abort', onAbort, { once: true });
-            }
-        }
-        req.on('error', (err) => {
-            if (!settled) { settled = true; clearTimeout(timer); reject(err); }
-        });
-        req.on('close', () => {
-            clearTimeout(timer);
-            if (signal) { signal.removeEventListener('abort', onAbort); }
-        });
-        if (payload) {
-            req.write(payload);
-        }
-        req.end();
-    });
-}
+const serenityHttp = workbenchHttp;
 
 function makeHttpError(status: number, data: any): any {
     const e: any = new Error(`HTTP ${status}`);
@@ -115,14 +60,42 @@ if (!processWithMarker[unhandledRejectionMarker]) {
 }
 
 let serverProcess: cp.ChildProcess | undefined;
-let serverOutputChannel: vscode.OutputChannel;
-let statusBarItem: vscode.StatusBarItem;
 
-const SERVER_HOST = '127.0.0.1';
-const SERVER_PORT = 8002;
-const SERVER_BASE = `http://${SERVER_HOST}:${SERVER_PORT}`;
-const API_BASE = `${SERVER_BASE}/api`;
-const ASK_URL = `${SERVER_BASE}/ask`;
+/**
+ * Synchronously terminates the managed server process (and its process tree on Windows).
+ */
+function stopServerProcess(): void {
+    const proc = serverProcess;
+    if (!proc) {
+        return;
+    }
+    serverProcess = undefined;
+    if (proc.killed || proc.exitCode !== null) {
+        return;
+    }
+    try {
+        if (process.platform === 'win32' && proc.pid) {
+            cp.execFileSync('taskkill', ['/pid', String(proc.pid), '/T', '/F'], {
+                stdio: 'ignore',
+                windowsHide: true,
+            });
+        } else {
+            proc.kill('SIGTERM');
+        }
+    } catch {
+        try {
+            proc.kill('SIGKILL');
+        } catch {
+            // Process already exited.
+        }
+    }
+}
+
+process.once('exit', stopServerProcess);
+process.once('SIGINT', stopServerProcess);
+process.once('SIGTERM', stopServerProcess);
+let serverOutputChannel: vscode.OutputChannel;
+let statusBarController: SerenityStatusBarController;
 
 function createSafeMarkdown(content: string): vscode.MarkdownString {
     const md = new vscode.MarkdownString(content);
@@ -162,7 +135,7 @@ function parseSseLine(line: string, onEvent: (data: any) => void): void {
 function findPythonInterpreter(context: vscode.ExtensionContext): { pythonPath: string; venvDir?: string } {
     const isWin = process.platform === 'win32';
     const config = vscode.workspace.getConfiguration('serenitydev');
-    let customPy = config.get<string>('pythonPath');
+    let customPy = process.env.SERENITY_PYTHON_PATH?.trim() || config.get<string>('pythonPath');
 
     // Fall back to standard VS Code python.defaultInterpreterPath if serenitydev.pythonPath not customized
     if (!customPy || customPy === 'python') {
@@ -209,13 +182,14 @@ function findPythonInterpreter(context: vscode.ExtensionContext): { pythonPath: 
 
     const homeDir = process.env.USERPROFILE || process.env.HOME || '';
     if (homeDir) {
-        candidateDirs.push(path.join(homeDir, 'Desktop', 'Hub', 'Serenities', 'SerenityDev', '.venv'));
         candidateDirs.push(path.join(homeDir, 'SerenityDev', '.venv'));
     }
 
     candidateDirs.push(
         path.join(context.extensionPath, '.venv'),
-        path.join(context.extensionPath, 'venv')
+        path.join(context.extensionPath, 'venv'),
+        path.resolve(context.extensionPath, '..', '..', '..', '..', '.venv'),
+        path.resolve(context.extensionPath, '..', '..', '..', '.venv')
     );
 
     for (const cand of candidateDirs) {
@@ -230,17 +204,20 @@ function findPythonInterpreter(context: vscode.ExtensionContext): { pythonPath: 
 }
 
 function findServerScript(context: vscode.ExtensionContext): string | undefined {
+    const envScript = process.env.SERENITY_SERVER_SCRIPT?.trim();
     const configuredScript = vscode.workspace.getConfiguration('serenitydev').get<string>('serverScript');
-    const candidates = [configuredScript];
+    const candidates = [envScript, configuredScript];
     for (const workspaceFolder of vscode.workspace.workspaceFolders ?? []) {
         candidates.push(path.join(workspaceFolder.uri.fsPath, 'serenitydevserver.py'));
     }
     const homeDir = process.env.USERPROFILE || process.env.HOME || '';
     if (homeDir) {
-        candidates.push(path.join(homeDir, 'Desktop', 'Hub', 'Serenities', 'SerenityDev', 'serenitydevserver.py'));
         candidates.push(path.join(homeDir, 'SerenityDev', 'serenitydevserver.py'));
     }
-    candidates.push(path.join(context.extensionPath, 'serenitydevserver.py'));
+    candidates.push(
+        path.resolve(context.extensionPath, '..', '..', '..', '..', 'serenitydevserver.py'),
+        path.join(context.extensionPath, 'serenitydevserver.py')
+    );
 
     for (const c of candidates) {
         if (c && fs.existsSync(c)) {
@@ -367,52 +344,23 @@ async function ensureServerStarted(context: vscode.ExtensionContext, showOutputO
     }
 }
 
-let isPolling = false;
 async function updateStatusBar() {
-    if (!statusBarItem || isPolling) { return; }
-    isPolling = true;
-    try {
-        const response = await axios.get(`${API_BASE}/status`, { timeout: 5000 });
-        const status = response.data?.status;
-        const currentModel = response.data?.current_model || 'Supervisor';
-        const modelShort = String(currentModel).split('\\').pop()?.split('/').pop()?.replace('.gguf', '') || currentModel;
-
-        if (status === 'online') {
-            statusBarItem.text = `$(check) Serenity: ${modelShort}`;
-            statusBarItem.tooltip = `SerenityDev Server Online (${currentModel})\nClick for Control Panel`;
-            statusBarItem.backgroundColor = undefined;
-        } else if (status === 'paused') {
-            statusBarItem.text = `$(pause) Serenity: Paused`;
-            statusBarItem.tooltip = `SerenityDev Server Paused\nClick to Resume`;
-            statusBarItem.backgroundColor = new vscode.ThemeColor('statusBarItem.errorBackground');
-        } else {
-            statusBarItem.text = `$(question) Serenity: Unknown`;
-            statusBarItem.tooltip = 'SerenityDev Server returned an unknown status\nClick for Control Panel';
-            statusBarItem.backgroundColor = undefined;
-        }
-    } catch {
-        statusBarItem.text = `$(error) Serenity: Offline`;
-        statusBarItem.tooltip = `SerenityDev Server Offline\nClick to Start Server`;
-        statusBarItem.backgroundColor = undefined;
-    } finally {
-        isPolling = false;
+    if (statusBarController) {
+        await statusBarController.refresh();
     }
-    statusBarItem.show();
 }
 
 export function activate(context: vscode.ExtensionContext) {
     serverOutputChannel = vscode.window.createOutputChannel("Serenity Server");
-    statusBarItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 100);
-    statusBarItem.text = `$(check) Serenity: Active`;
-    statusBarItem.command = 'serenity.showMenu';
-    statusBarItem.show();
+    statusBarController = new SerenityStatusBarController();
 
-    context.subscriptions.push(serverOutputChannel, statusBarItem);
+    context.subscriptions.push(serverOutputChannel, statusBarController, { dispose: stopServerProcess });
 
     context.subscriptions.push(
         vscode.commands.registerCommand('serenity.keepEdit', async (backupId: string) => {
             try {
                 await axios.post(`${API_BASE}/edit/keep`, { backup_id: backupId });
+                clearPendingEditByBackup(backupId);
                 vscode.window.showInformationMessage(`✅ Edit kept (Backup: ${backupId})`);
             } catch (err: any) {
                 vscode.window.showErrorMessage(`Failed to keep edit: ${err.message}`);
@@ -421,6 +369,7 @@ export function activate(context: vscode.ExtensionContext) {
         vscode.commands.registerCommand('serenity.revertEdit', async (backupId: string) => {
             try {
                 await axios.post(`${API_BASE}/edit/revert`, { backup_id: backupId });
+                clearPendingEditByBackup(backupId);
                 vscode.window.showWarningMessage(`❌ File edit reverted to original state.`);
             } catch (err: any) {
                 vscode.window.showErrorMessage(`Failed to revert edit: ${err.message}`);
@@ -428,7 +377,69 @@ export function activate(context: vscode.ExtensionContext) {
         })
     );
 
+    async function collectEditorContext(references?: readonly vscode.ChatPromptReference[]): Promise<string> {
+        const sections: string[] = [];
+        const editor = vscode.window.activeTextEditor;
+        if (editor) {
+            const doc = editor.document;
+            const relPath = vscode.workspace.asRelativePath(doc.uri, false);
+            const langId = doc.languageId;
+            if (!editor.selection.isEmpty) {
+                const selText = doc.getText(editor.selection).slice(0, 4000);
+                sections.push(`Active File: ${relPath} (${langId}, selected L${editor.selection.start.line + 1}-L${editor.selection.end.line + 1}):\n\`\`\`${langId}\n${selText}\n\`\`\``);
+            } else {
+                const curLine = editor.selection.active.line;
+                const startLine = Math.max(0, curLine - 40);
+                const endLine = Math.min(doc.lineCount - 1, curLine + 40);
+                const range = new vscode.Range(startLine, 0, endLine, doc.lineAt(endLine).text.length);
+                const snippet = doc.getText(range).slice(0, 4000);
+                sections.push(`Active File: ${relPath} (${langId}, cursor L${curLine + 1}, showing L${startLine + 1}-L${endLine + 1}):\n\`\`\`${langId}\n${snippet}\n\`\`\``);
+            }
+
+            const diags = vscode.languages.getDiagnostics(doc.uri)
+                .filter(d => d.severity === vscode.DiagnosticSeverity.Error || d.severity === vscode.DiagnosticSeverity.Warning)
+                .slice(0, 15);
+            if (diags.length > 0) {
+                const diagLines = diags.map(d => {
+                    const sev = d.severity === vscode.DiagnosticSeverity.Error ? 'ERROR' : 'WARN';
+                    return `- [${sev}] L${d.range.start.line + 1}: ${d.message}`;
+                });
+                sections.push(`Active Diagnostics (${relPath}):\n${diagLines.join('\n')}`);
+            }
+        }
+
+        if (references && references.length > 0) {
+            for (const ref of references.slice(0, 5)) {
+                try {
+                    const val: any = ref.value;
+                    if (val instanceof vscode.Uri) {
+                        const doc = await vscode.workspace.openTextDocument(val);
+                        const rel = vscode.workspace.asRelativePath(val, false);
+                        sections.push(`Referenced File (${rel}):\n\`\`\`${doc.languageId}\n${doc.getText().slice(0, 4000)}\n\`\`\``);
+                    } else if (val && val.uri instanceof vscode.Uri && val.range instanceof vscode.Range) {
+                        const doc = await vscode.workspace.openTextDocument(val.uri);
+                        const rel = vscode.workspace.asRelativePath(val.uri, false);
+                        sections.push(`Referenced Range (${rel}:L${val.range.start.line + 1}-L${val.range.end.line + 1}):\n\`\`\`${doc.languageId}\n${doc.getText(val.range).slice(0, 4000)}\n\`\`\``);
+                    } else if (typeof val === 'string' && val.trim()) {
+                        sections.push(`Reference (${ref.id || 'context'}): ${val.slice(0, 2000)}`);
+                    }
+                } catch { }
+            }
+        }
+        return sections.join('\n\n');
+    }
+
     const chatParticipant = vscode.chat.createChatParticipant('serenitydev.assistant', async (request: vscode.ChatRequest, chatContext: vscode.ChatContext, response: vscode.ChatResponseStream, token: vscode.CancellationToken) => {
+        if (request.command === 'clear' || request.prompt.trim().toLowerCase() === '/clear') {
+            if (await ensureServerStarted(context, false)) {
+                try {
+                    await axios.delete(`${API_BASE}/session/native_chat`, { timeout: 3000 });
+                } catch { }
+            }
+            response.markdown(createSafeMarkdown('🧹 **Session cleared.** Fresh context initialized.'));
+            return;
+        }
+
         response.progress('Initiating SerenityDev Orchestration Pipeline...');
 
         if (!(await ensureServerStarted(context, true))) {
@@ -436,10 +447,13 @@ export function activate(context: vscode.ExtensionContext) {
             return;
         }
 
+        const editorContext = await collectEditorContext(request.references);
+
         return new Promise<void>((resolve) => {
-            const effectivePrompt = request.command ? `/${request.command} ${request.prompt}`.trim() : request.prompt;
             const postData = JSON.stringify({
-                prompt: effectivePrompt,
+                prompt: request.prompt,
+                mode: request.command || 'agent',
+                context: editorContext,
                 session_id: 'native_chat',
                 workspace_dir: vscode.workspace.workspaceFolders?.[0]?.uri.fsPath || ''
             });
@@ -457,15 +471,21 @@ export function activate(context: vscode.ExtensionContext) {
                 }
             }, (res: http.IncomingMessage) => {
                 let buffer = '';
+                let reportedThoughtProgress = false;
                 res.on('data', (chunk: any) => {
                     buffer += chunk.toString();
-                    let lines = buffer.split('\n');
+                    const lines = buffer.split('\n');
                     buffer = lines.pop() || '';
 
                     for (const line of lines) {
                         parseSseLine(line, (data) => {
                             if (data.type === 'progress' && typeof data.text === 'string') {
                                 response.progress(data.text);
+                            } else if (data.type === 'thought') {
+                                if (!reportedThoughtProgress) {
+                                    response.progress('💭 Reasoning...');
+                                    reportedThoughtProgress = true;
+                                }
                             } else if (data.type === 'content' && typeof data.content === 'string') {
                                 response.markdown(createSafeMarkdown(data.content));
                             } else if (data.type === 'error' && typeof data.detail === 'string') {
@@ -548,34 +568,96 @@ export function activate(context: vscode.ExtensionContext) {
             }
 
             let prompt = '';
+            const structuredMessages: any[] = [];
             for (const msg of messages) {
                 let textContent = '';
+                const role = msg.role === vscode.LanguageModelChatMessageRole.Assistant
+                    ? 'assistant'
+                    : (msg.role === vscode.LanguageModelChatMessageRole.User ? 'user' : 'system');
+
+                const textParts: string[] = [];
+                const toolCalls: any[] = [];
+                const toolResults: any[] = [];
+
                 for (const part of msg.content || []) {
                     if (part instanceof vscode.LanguageModelTextPart) {
                         textContent += part.value;
+                        textParts.push(part.value);
+                    } else if (part instanceof vscode.LanguageModelToolCallPart) {
+                        toolCalls.push({
+                            id: part.callId,
+                            type: 'function',
+                            function: {
+                                name: part.name,
+                                arguments: JSON.stringify(part.input ?? {})
+                            }
+                        });
+                    } else if (part instanceof vscode.LanguageModelToolResultPart) {
+                        const resultText = (part.content || []).map((c: any) => {
+                            if (c instanceof vscode.LanguageModelTextPart) { return c.value; }
+                            if (c && typeof c.value === 'string') { return c.value; }
+                            if (typeof c === 'string') { return c; }
+                            return JSON.stringify(c);
+                        }).join('\n');
+                        toolResults.push({
+                            role: 'tool',
+                            tool_call_id: part.callId,
+                            content: resultText
+                        });
                     } else if (part && typeof (part as any).value === 'string') {
                         textContent += (part as any).value;
+                        textParts.push((part as any).value);
                     } else if (part && typeof (part as any).text === 'string') {
                         textContent += (part as any).text;
+                        textParts.push((part as any).text);
                     } else if (typeof part === 'string') {
                         textContent += part;
+                        textParts.push(part);
                     }
                 }
 
                 if (msg.role === vscode.LanguageModelChatMessageRole.User) {
                     prompt += `User: ${textContent}\n`;
+                    structuredMessages.push({ role, content: textParts.join('') });
+                    for (const tr of toolResults) {
+                        structuredMessages.push(tr);
+                    }
                 } else if (msg.role === vscode.LanguageModelChatMessageRole.Assistant) {
                     prompt += `Assistant: ${textContent}\n`;
+                    if (toolCalls.length > 0) {
+                        structuredMessages.push({
+                            role: 'assistant',
+                            content: textParts.join(''),
+                            tool_calls: toolCalls
+                        });
+                    } else {
+                        structuredMessages.push({ role, content: textParts.join('') });
+                    }
                 } else {
                     prompt += `System: ${textContent}\n`;
+                    structuredMessages.push({ role, content: textParts.join('') });
                 }
             }
 
+            const mappedTools = Array.isArray(options?.tools)
+                ? options.tools.map((t: any) => ({
+                    type: 'function',
+                    function: {
+                        name: t.name,
+                        description: t.description || '',
+                        parameters: t.inputSchema || { type: 'object', properties: {} }
+                    }
+                }))
+                : [];
+            const externalToolLoop = mappedTools.length > 0;
+
             return new Promise<void>((resolve) => {
                 const postData = JSON.stringify({
-                    prompt: prompt,
+                    prompt: externalToolLoop ? '' : prompt,
                     model: model.id,
                     session_id: 'native_lm_picker',
+                    stateless: true,
+                    ...(externalToolLoop ? { messages: structuredMessages, tools: mappedTools } : {}),
                     workspace_dir: vscode.workspace.workspaceFolders?.[0]?.uri.fsPath || ''
                 });
 
@@ -592,32 +674,40 @@ export function activate(context: vscode.ExtensionContext) {
                     }
                 }, (res: http.IncomingMessage) => {
                     let buffer = '';
-                    let hasReportedText = false;
+                    let hasReportedOutput = false;
                     const stepSummaries: string[] = [];
 
                     const handleDataEvent = (data: any) => {
-                        if (data.type === 'content' && typeof data.content === 'string') {
+                        if (data.type === 'thought') {
+                            return;
+                        } else if (data.type === 'tool_call' && typeof data.name === 'string') {
+                            const callId = typeof data.call_id === 'string' ? data.call_id : `call_${Date.now()}`;
+                            const inputObj = (data.input && typeof data.input === 'object') ? data.input : {};
+                            progress.report(new vscode.LanguageModelToolCallPart(callId, data.name, inputObj));
+                            hasReportedOutput = true;
+                        } else if (data.type === 'content' && typeof data.content === 'string') {
                             progress.report(new vscode.LanguageModelTextPart(data.content));
-                            hasReportedText = true;
+                            hasReportedOutput = true;
                         } else if (data.type === 'progress' && typeof data.text === 'string') {
-                            progress.report(new vscode.LanguageModelTextPart(`\n_${data.text}_\n\n`));
-                            hasReportedText = true;
+                            if (!externalToolLoop) {
+                                progress.report(new vscode.LanguageModelTextPart(`\n_${data.text}_\n\n`));
+                                hasReportedOutput = true;
+                            }
                             stepSummaries.push(data.text);
                         } else if (data.type === 'edit_proof') {
                             const proofTag = data.proof ? `\`${data.proof}\`` : (data.details || 'Edit applied');
                             progress.report(new vscode.LanguageModelTextPart(`\n> 📝 **Edit Proof:** ${proofTag}\n\n`));
-                            hasReportedText = true;
+                            hasReportedOutput = true;
                             stepSummaries.push(`Applied edit: ${data.proof || data.details || 'Edit applied'}`);
                         } else if (data.type === 'error' && typeof data.detail === 'string') {
                             progress.report(new vscode.LanguageModelTextPart(`\n\n❌ **Error:** ${data.detail}\n\n`));
-                            hasReportedText = true;
+                            hasReportedOutput = true;
                         }
                     };
 
                     res.on('data', (chunk: any) => {
                         buffer += chunk.toString();
-
-                        let lines = buffer.split('\n');
+                        const lines = buffer.split('\n');
                         buffer = lines.pop() || '';
 
                         for (const line of lines) {
@@ -631,14 +721,13 @@ export function activate(context: vscode.ExtensionContext) {
                         }
                         if (res.statusCode && res.statusCode >= 400) {
                             progress.report(new vscode.LanguageModelTextPart(`❌ SerenityDev server returned HTTP ${res.statusCode}.`));
-                            hasReportedText = true;
+                            hasReportedOutput = true;
                         }
-                        if (!hasReportedText) {
+                        if (!hasReportedOutput) {
                             const fallback = stepSummaries.length > 0
                                 ? `Task completed:\n\n${stepSummaries.map(s => `- ${s}`).join('\n')}`
                                 : 'Task completed successfully.';
                             progress.report(new vscode.LanguageModelTextPart(fallback));
-                            hasReportedText = true;
                         }
                         resolve();
                     });
@@ -677,487 +766,595 @@ export function activate(context: vscode.ExtensionContext) {
         }
     };
 
-    const inlineCompletionProvider: vscode.InlineCompletionItemProvider = {
-        async provideInlineCompletionItems(document, position, _context, token) {
-            if (!(await ensureServerStarted(context))) { return []; }
-            const text = document.getText();
-            const offset = document.offsetAt(position);
-            if (token.isCancellationRequested) { return []; }
+const inlineCompletionProvider: vscode.InlineCompletionItemProvider = {
+    async provideInlineCompletionItems(document, position, _context, token) {
+        if (token.isCancellationRequested) { return []; }
 
-            const controller = new AbortController();
-            const cancellationSubscription = token.onCancellationRequested(() => controller.abort());
-            try {
-                const response = await axios.post<{ completion?: string }>(
-                    `${SERVER_BASE}/fim`,
-                    { prefix: text.slice(0, offset), suffix: text.slice(offset) },
-                    { timeout: 60000, signal: controller.signal }
-                );
-                const completion = response.data?.completion;
-                if (typeof completion !== 'string' || completion.length === 0) { return []; }
-                return [new vscode.InlineCompletionItem(completion, new vscode.Range(position, position))];
-            } catch (error) {
-                console.error(`SerenityDev inline completion failed: ${getErrorMessage(error)}`);
-                return [];
-            } finally {
-                cancellationSubscription.dispose();
-            }
+        // 300 ms debounce before hitting backend or VRAM
+        const debouncedOk = await new Promise<boolean>((resolve) => {
+            let done = false;
+            const timer = setTimeout(() => {
+                if (!done) { done = true; cancelSub.dispose(); resolve(true); }
+            }, 300);
+            const cancelSub = token.onCancellationRequested(() => {
+                if (!done) { done = true; clearTimeout(timer); cancelSub.dispose(); resolve(false); }
+            });
+        });
+        if (!debouncedOk || token.isCancellationRequested) { return []; }
+        if (!(await ensureServerStarted(context))) { return []; }
+        if (token.isCancellationRequested) { return []; }
+
+        // Bounded cursor window: 150 lines above, 50 lines below
+        const startLine = Math.max(0, position.line - 150);
+        const endLine = Math.min(document.lineCount - 1, position.line + 50);
+        const prefix = document.getText(new vscode.Range(new vscode.Position(startLine, 0), position));
+        const suffix = document.getText(new vscode.Range(position, document.lineAt(endLine).range.end));
+        const workspaceDir = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+
+        const controller = new AbortController();
+        const cancellationSubscription = token.onCancellationRequested(() => controller.abort());
+        try {
+            const response = await axios.post<{ completion?: string }>(
+                `${SERVER_BASE}/fim`,
+                { prefix, suffix, workspace_dir: workspaceDir },
+                { timeout: 60000, signal: controller.signal }
+            );
+            const completion = response.data?.completion;
+            if (typeof completion !== 'string' || completion.length === 0) { return []; }
+            return [new vscode.InlineCompletionItem(completion, new vscode.Range(position, position))];
+        } catch (error) {
+            console.error(`SerenityDev inline completion failed: ${getErrorMessage(error)}`);
+            return [];
+        } finally {
+            cancellationSubscription.dispose();
         }
-    };
+    }
+};
 
-    context.subscriptions.push(
-        vscode.lm.registerLanguageModelChatProvider('serenitydev', lmProvider),
-        vscode.languages.registerInlineCompletionItemProvider({ pattern: '**' }, inlineCompletionProvider)
-    );
+context.subscriptions.push(
+    vscode.lm.registerLanguageModelChatProvider('serenitydev', lmProvider),
+    vscode.languages.registerInlineCompletionItemProvider({ pattern: '**' }, inlineCompletionProvider)
+);
 
-    const provider = new SerenityChatProvider(context.extensionUri, context);
-    context.subscriptions.push(
-        vscode.window.registerWebviewViewProvider(SerenityChatProvider.viewType, provider)
-    );
+const provider = new SerenityChatProvider(context.extensionUri, context);
+context.subscriptions.push(
+    vscode.window.registerWebviewViewProvider(SerenityChatProvider.viewType, provider)
+);
 
-    context.subscriptions.push(
-        vscode.commands.registerCommand('serenity.startServer', async () => {
-            vscode.window.showInformationMessage('🚀 Starting SerenityDev Server...');
-            const online = await ensureServerStarted(context, true);
-            if (online) {
-                vscode.window.showInformationMessage('🟢 SerenityDev Server is running and healthy.');
-            } else {
-                vscode.window.showErrorMessage('❌ Failed to start SerenityDev Server. Check output logs.');
+registerDiagnosticsSync(context);
+registerTerminalWatcher(context, (prompt) => provider.submitPromptFromCommand(prompt));
+registerApprovalPoller(context);
+registerInlineEditAndDiff(context);
+registerSettingsPanel(context, updateStatusBar);
+registerGitAiCommands(context);
+
+context.subscriptions.push(
+    vscode.commands.registerCommand('serenity.startServer', async () => {
+        vscode.window.showInformationMessage('🚀 Starting SerenityDev Server...');
+        const online = await ensureServerStarted(context, true);
+        if (online) {
+            vscode.window.showInformationMessage('🟢 SerenityDev Server is running and healthy.');
+        } else {
+            vscode.window.showErrorMessage('❌ Failed to start SerenityDev Server. Check output logs.');
+        }
+        await updateStatusBar();
+    }),
+    vscode.commands.registerCommand('serenity.stopServer', async () => {
+        stopServerProcess();
+        try {
+            await axios.post(`${API_BASE}/shutdown`, {}, { timeout: 2000 }).catch(() => { });
+        } catch { }
+        vscode.window.showInformationMessage('🛑 SerenityDev Server stopped.');
+        await updateStatusBar();
+    }),
+    vscode.commands.registerCommand('serenity.toggleServer', async () => {
+        if (await isServerOnline()) {
+            await vscode.commands.executeCommand('serenity.stopServer');
+        } else {
+            await vscode.commands.executeCommand('serenity.startServer');
+        }
+    }),
+    vscode.commands.registerCommand('serenity.selectModel', async () => {
+        try {
+            const modelsRes = await axios.get(`${API_BASE}/models`);
+            interface ModelQuickPickItem extends vscode.QuickPickItem {
+                modelId: string;
             }
+            const modelsList = modelsRes.data?.models || [];
+            const picks: ModelQuickPickItem[] = modelsList.map((m: any) => ({
+                label: m.name || m.id,
+                description: `ID: ${m.id}`,
+                modelId: m.id
+            }));
+
+            if (picks.length === 0) {
+                vscode.window.showWarningMessage('No models currently detected. Try adding a custom model folder.');
+                return;
+            }
+
+            const chosen = await vscode.window.showQuickPick<ModelQuickPickItem>(picks, {
+                placeHolder: 'Select Active Model for SerenityDev Orchestrator'
+            });
+            if (!chosen) { return; }
+
+            await axios.post(`${API_BASE}/config`, { current_model: chosen.modelId });
+            vscode.window.showInformationMessage(`✅ Active Model switched to: ${chosen.label}`);
             await updateStatusBar();
-        }),
-        vscode.commands.registerCommand('serenity.stopServer', async () => {
-            if (serverProcess && !serverProcess.killed) {
-                serverProcess.kill();
-                serverProcess = undefined;
-            }
-            try {
-                await axios.post(`${API_BASE}/shutdown`, {}, { timeout: 2000 }).catch(() => {});
-            } catch { }
-            vscode.window.showInformationMessage('🛑 SerenityDev Server stopped.');
+        } catch (err: any) {
+            vscode.window.showErrorMessage(`Failed to switch active model: ${err.message}`);
+        }
+    }),
+    vscode.commands.registerCommand('serenity.scanModels', async () => {
+        try {
+            await axios.post(`${API_BASE}/register`);
+            await new Promise(r => setTimeout(r, 600));
+            const modelsRes = await axios.get(`${API_BASE}/models`);
+            const modelsList = modelsRes.data?.models || [];
+            vscode.window.showInformationMessage(`🔍 Scan Complete: Detected ${modelsList.length} local models.`);
             await updateStatusBar();
-        }),
-        vscode.commands.registerCommand('serenity.toggleServer', async () => {
-            if (await isServerOnline()) {
-                await vscode.commands.executeCommand('serenity.stopServer');
-            } else {
-                await vscode.commands.executeCommand('serenity.startServer');
-            }
-        }),
-        vscode.commands.registerCommand('serenity.selectModel', async () => {
-            try {
-                const modelsRes = await axios.get(`${API_BASE}/models`);
-                interface ModelQuickPickItem extends vscode.QuickPickItem {
-                    modelId: string;
-                }
-                const modelsList = modelsRes.data?.models || [];
-                const picks: ModelQuickPickItem[] = modelsList.map((m: any) => ({
-                    label: m.name || m.id,
-                    description: `ID: ${m.id}`,
-                    modelId: m.id
-                }));
+        } catch (err: any) {
+            vscode.window.showErrorMessage(`Model scan failed: ${err.message}`);
+        }
+    }),
+    vscode.commands.registerCommand('serenity.explainPlanning', () => {
+        const panel = vscode.window.createWebviewPanel(
+            'serenityPlanningExplainer',
+            'SerenityDev: Planning & Orchestration Architecture',
+            vscode.ViewColumn.Beside,
+            { enableScripts: true, retainContextWhenHidden: true }
+        );
+        panel.webview.html = getPlanningExplainerHtml();
+    }),
+    vscode.commands.registerCommand('serenity.restartServer', async () => {
+        try {
+            await axios.post(`${API_BASE}/restart`);
+            vscode.window.showInformationMessage('🔄 SerenityDev Server restarted. Internal state reset.');
+            await updateStatusBar();
+        } catch (err: any) {
+            vscode.window.showErrorMessage(`Failed to restart SerenityDev server: ${err.message}`);
+        }
+    }),
+    vscode.commands.registerCommand('serenity.unloadModel', async () => {
+        try {
+            await axios.post(`${API_BASE}/control/unload`);
+            vscode.window.showInformationMessage('🧹 SerenityDev: Active models unloaded. VRAM freed.');
+            await updateStatusBar();
+        } catch (err: any) {
+            vscode.window.showErrorMessage(`Failed to unload models: ${err.message}`);
+        }
+    }),
+    vscode.commands.registerCommand('serenity.setKVCache', async () => {
+        const kChoice = await vscode.window.showQuickPick([
+            'f16 (Standard Unquantized)',
+            'q8_0 (8-bit Quantized - Medium Saving)',
+            'q4_0 (4-bit Quantized - Maximum Saving)',
+            'q5_1 (5-bit Quantized - Balanced)'
+        ], { placeHolder: 'Select Key Cache Quantization (K)' });
+        if (!kChoice) { return; }
 
-                if (picks.length === 0) {
-                    vscode.window.showWarningMessage('No models currently detected. Try adding a custom model folder.');
-                    return;
-                }
+        const vChoice = await vscode.window.showQuickPick([
+            'f16 (Standard Unquantized)',
+            'q8_0 (8-bit Quantized - Medium Saving)',
+            'q4_0 (4-bit Quantized - Maximum Saving)',
+            'q5_1 (5-bit Quantized - Balanced)'
+        ], { placeHolder: 'Select Value Cache Quantization (V)' });
+        if (!vChoice) { return; }
 
-                const chosen = await vscode.window.showQuickPick<ModelQuickPickItem>(picks, {
-                    placeHolder: 'Select Active Model for SerenityDev Orchestrator'
-                });
-                if (!chosen) { return; }
+        const kVal = kChoice.split(' ')[0];
+        const vVal = vChoice.split(' ')[0];
+        try {
+            await axios.post(`${API_BASE}/config`, { cache_type_k: kVal, cache_type_v: vVal });
+            vscode.window.showInformationMessage(`⚙️ KV Cache updated: K=${kVal}, V=${vVal}`);
+            await updateStatusBar();
+        } catch (err: any) {
+            vscode.window.showErrorMessage(`Failed to update KV Cache: ${err.message}`);
+        }
+    }),
+    vscode.commands.registerCommand('serenity.setContextSize', async () => {
+        const ctxChoice = await vscode.window.showQuickPick([
+            '2048 (Low Memory)',
+            '4096 (Standard)',
+            '8192 (Medium)',
+            '16384 (Default 16k)',
+            '32768 (Large 32k)',
+            '65536 (Huge 64k)',
+            '98304 (96k Extended)',
+            '128000 (Maximum 128k)',
+            '262144 (Ultra 256k)',
+            'Custom Value...'
+        ], { placeHolder: 'Select Context Window Size (tokens)' });
+        if (!ctxChoice) { return; }
 
-                await axios.post(`${API_BASE}/config`, { current_model: chosen.modelId });
-                vscode.window.showInformationMessage(`✅ Active Model switched to: ${chosen.label}`);
-                await updateStatusBar();
-            } catch (err: any) {
-                vscode.window.showErrorMessage(`Failed to switch active model: ${err.message}`);
-            }
-        }),
-        vscode.commands.registerCommand('serenity.scanModels', async () => {
-            try {
-                await axios.post(`${API_BASE}/register`);
-                await new Promise(r => setTimeout(r, 600));
-                const modelsRes = await axios.get(`${API_BASE}/models`);
-                const modelsList = modelsRes.data?.models || [];
-                vscode.window.showInformationMessage(`🔍 Scan Complete: Detected ${modelsList.length} local models.`);
-                await updateStatusBar();
-            } catch (err: any) {
-                vscode.window.showErrorMessage(`Model scan failed: ${err.message}`);
-            }
-        }),
-        vscode.commands.registerCommand('serenity.explainPlanning', () => {
-            const panel = vscode.window.createWebviewPanel(
-                'serenityPlanningExplainer',
-                'SerenityDev: Planning & Orchestration Architecture',
-                vscode.ViewColumn.Beside,
-                { enableScripts: true, retainContextWhenHidden: true }
-            );
-            panel.webview.html = getPlanningExplainerHtml();
-        }),
-        vscode.commands.registerCommand('serenity.restartServer', async () => {
-            try {
-                await axios.post(`${API_BASE}/restart`);
-                vscode.window.showInformationMessage('🔄 SerenityDev Server restarted. Internal state reset.');
-                await updateStatusBar();
-            } catch (err: any) {
-                vscode.window.showErrorMessage(`Failed to restart SerenityDev server: ${err.message}`);
-            }
-        }),
-        vscode.commands.registerCommand('serenity.unloadModel', async () => {
-            try {
-                await axios.post(`${API_BASE}/control/unload`);
-                vscode.window.showInformationMessage('🧹 SerenityDev: Active models unloaded. VRAM freed.');
-                await updateStatusBar();
-            } catch (err: any) {
-                vscode.window.showErrorMessage(`Failed to unload models: ${err.message}`);
-            }
-        }),
-        vscode.commands.registerCommand('serenity.setKVCache', async () => {
-            const kChoice = await vscode.window.showQuickPick([
-                'f16 (Standard Unquantized)',
-                'q8_0 (8-bit Quantized - Medium Saving)',
-                'q4_0 (4-bit Quantized - Maximum Saving)',
-                'q5_1 (5-bit Quantized - Balanced)'
-            ], { placeHolder: 'Select Key Cache Quantization (K)' });
-            if (!kChoice) { return; }
-
-            const vChoice = await vscode.window.showQuickPick([
-                'f16 (Standard Unquantized)',
-                'q8_0 (8-bit Quantized - Medium Saving)',
-                'q4_0 (4-bit Quantized - Maximum Saving)',
-                'q5_1 (5-bit Quantized - Balanced)'
-            ], { placeHolder: 'Select Value Cache Quantization (V)' });
-            if (!vChoice) { return; }
-
-            const kVal = kChoice.split(' ')[0];
-            const vVal = vChoice.split(' ')[0];
-            try {
-                await axios.post(`${API_BASE}/config`, { cache_type_k: kVal, cache_type_v: vVal });
-                vscode.window.showInformationMessage(`⚙️ KV Cache updated: K=${kVal}, V=${vVal}`);
-                await updateStatusBar();
-            } catch (err: any) {
-                vscode.window.showErrorMessage(`Failed to update KV Cache: ${err.message}`);
-            }
-        }),
-        vscode.commands.registerCommand('serenity.setContextSize', async () => {
-            const ctxChoice = await vscode.window.showQuickPick([
-                '2048 (Low Memory)',
-                '4096 (Standard)',
-                '8192 (Medium)',
-                '16384 (Default 16k)',
-                '32768 (Large 32k)',
-                '65536 (Huge 64k)',
-                '98304 (96k Extended)',
-                '128000 (Maximum 128k)',
-                '262144 (Ultra 256k)',
-                'Custom Value...'
-            ], { placeHolder: 'Select Context Window Size (tokens)' });
-            if (!ctxChoice) { return; }
-
-            let ctxSize = 16384;
-            if (ctxChoice.startsWith('Custom')) {
-                const input = await vscode.window.showInputBox({
-                    prompt: 'Enter context window size in tokens (e.g. 8192, 32768)',
-                    validateInput: (v) => (!isNaN(Number(v)) && Number(v) >= 512 ? null : 'Must be integer >= 512')
-                });
-                if (!input) { return; }
-                ctxSize = parseInt(input, 10);
-            } else {
-                ctxSize = parseInt(ctxChoice.split(' ')[0], 10);
-            }
-
-            try {
-                await axios.post(`${API_BASE}/config`, { context_window: ctxSize });
-                vscode.window.showInformationMessage(`📐 Context Window set to: ${ctxSize} tokens`);
-                await updateStatusBar();
-            } catch (err: any) {
-                vscode.window.showErrorMessage(`Failed to update context size: ${err.message}`);
-            }
-        }),
-        vscode.commands.registerCommand('serenity.setGpuLayers', async () => {
+        let ctxSize = 16384;
+        if (ctxChoice.startsWith('Custom')) {
             const input = await vscode.window.showInputBox({
-                prompt: 'Enter GPU Layer Offload Count (-1 for Auto/Dynamic VRAM Guard, 0 for CPU only, or any layer count)',
-                placeHolder: '-1 (Auto), 0 (CPU), or any integer (e.g. 33, 60)',
-                validateInput: (v) => {
-                    const clean = v.trim().toLowerCase();
-                    if (clean === 'auto' || clean === '-1') {
-                        return null;
-                    }
-                    if (!isNaN(Number(clean)) && Number(clean) >= 0) {
-                        return null;
-                    }
-                    return 'Must be "Auto", "-1", or an integer >= 0';
-                }
+                prompt: 'Enter context window size in tokens (e.g. 8192, 32768)',
+                validateInput: (v) => (!isNaN(Number(v)) && Number(v) >= 512 ? null : 'Must be integer >= 512')
             });
-            if (input === undefined) { return; }
+            if (!input) { return; }
+            ctxSize = parseInt(input, 10);
+        } else {
+            ctxSize = parseInt(ctxChoice.split(' ')[0], 10);
+        }
 
-            const clean = input.trim().toLowerCase();
-            const layers = (clean === 'auto' || clean === '-1') ? -1 : parseInt(clean, 10);
-
-            try {
-                await axios.post(`${API_BASE}/config`, { gpu_layers: layers });
-                const label = layers === -1 ? 'Auto (Dynamic VRAM Guard)' : `${layers} layers`;
-                vscode.window.showInformationMessage(`⚡ GPU Layer Offload set to: ${label}`);
-                await updateStatusBar();
-            } catch (err: any) {
-                vscode.window.showErrorMessage(`Failed to update GPU layers: ${err.message}`);
-            }
-        }),
-        vscode.commands.registerCommand('serenity.setReasoningStrength', async () => {
-            const choice = await vscode.window.showQuickPick([
-                { label: 'Low', description: 'Concise thoughts, minimal intermediate token generation', value: 'low' },
-                { label: 'Medium', description: 'Balanced step-by-step reasoning and verification', value: 'medium' },
-                { label: 'High', description: 'Deep architectural reasoning, edge case analysis', value: 'high' },
-                { label: 'XHigh', description: 'Exhaustive multi-perspective breakdown and validation', value: 'xhigh' }
-            ], { placeHolder: 'Select Reasoning Strength (Thought Depth)' });
-            if (!choice) { return; }
-
-            try {
-                await axios.post(`${API_BASE}/config`, { reasoning_strength: choice.value });
-                vscode.window.showInformationMessage(`💭 Reasoning Strength set to: ${choice.label}`);
-                await updateStatusBar();
-            } catch (err: any) {
-                vscode.window.showErrorMessage(`Failed to update reasoning strength: ${err.message}`);
-            }
-        }),
-        vscode.commands.registerCommand('serenity.setLimitTier', async () => {
-            const choice = await vscode.window.showQuickPick([
-                { label: 'Default (16 turns)', description: 'Standard balanced execution loop cap', value: 'default' },
-                { label: 'Low (8 turns)', description: 'Fast token-efficient single-task turn cap', value: 'low' },
-                { label: 'Medium (25 turns)', description: 'Multi-step planning and editing turn cap', value: 'medium' },
-                { label: 'High (50 turns)', description: 'Complex deep-dive refactoring turn cap', value: 'high' },
-                { label: '⚡ Autonomy (Unlimited)', description: 'Unrestricted 1000+ loops, auto-continue active, max subagents', value: 'autonomy' }
-            ], { placeHolder: 'Select Execution Limit Tier' });
-            if (!choice) { return; }
-
-            try {
-                await axios.post(`${API_BASE}/config`, { limit_tier: choice.value });
-                vscode.window.showInformationMessage(`🎯 Limit Tier set to: ${choice.label}`);
-                await updateStatusBar();
-            } catch (err: any) {
-                vscode.window.showErrorMessage(`Failed to update limit tier: ${err.message}`);
-            }
-        }),
-        vscode.commands.registerCommand('serenity.manageMemory', async () => {
-            try {
-                const memRes = await axios.get(`${API_BASE}/memory`);
-                const memories = memRes.data?.memories || [];
-                const items: vscode.QuickPickItem[] = [
-                    { label: '➕ Store New Memory...', description: 'Add a persistent architectural fact or preference' },
-                    { label: '🧹 Purge All Long-Term Memories', description: `Delete all ${memories.length} entries from database` }
-                ];
-                memories.forEach((m: any) => {
-                    items.push({
-                        label: `[${(m.category || 'general').toUpperCase()}] ${m.key}`,
-                        description: m.content
-                    });
-                });
-
-                const selection = await vscode.window.showQuickPick(items, {
-                    placeHolder: `Long-Term Memory Database (${memories.length} entries)`
-                });
-                if (!selection) { return; }
-
-                if (selection.label.startsWith('➕')) {
-                    const keyInput = await vscode.window.showInputBox({ prompt: 'Memory Key (e.g. preferred_framework, auth_pattern)' });
-                    if (!keyInput) { return; }
-                    const catInput = await vscode.window.showQuickPick(['architecture', 'decisions', 'code_patterns', 'preferences', 'general'], { placeHolder: 'Select Category' });
-                    if (!catInput) { return; }
-                    const contentInput = await vscode.window.showInputBox({ prompt: 'Memory Content to persist across agent turns' });
-                    if (!contentInput) { return; }
-                    await axios.post(`${API_BASE}/memory`, { key: keyInput, category: catInput, content: contentInput });
-                    vscode.window.showInformationMessage(`🧠 Saved persistent memory: ${keyInput}`);
-                } else if (selection.label.startsWith('🧹')) {
-                    const confirm = await vscode.window.showWarningMessage('Are you sure you want to purge all long-term memories?', { modal: true }, 'Purge All');
-                    if (confirm === 'Purge All') {
-                        await axios.delete(`${API_BASE}/memory`);
-                        vscode.window.showInformationMessage('🧠 Purged all long-term memories.');
-                    }
-                } else {
-                    const rawKey = selection.label.split('] ')[1] || selection.label;
-                    const action = await vscode.window.showQuickPick(['Delete Memory', 'Keep / Cancel'], { placeHolder: `Action for memory '${rawKey}'` });
-                    if (action === 'Delete Memory') {
-                        await axios.delete(`${API_BASE}/memory/${encodeURIComponent(rawKey)}`);
-                        vscode.window.showInformationMessage(`🗑️ Deleted memory: ${rawKey}`);
-                    }
+        try {
+            await axios.post(`${API_BASE}/config`, { context_window: ctxSize });
+            vscode.window.showInformationMessage(`📐 Context Window set to: ${ctxSize} tokens`);
+            await updateStatusBar();
+        } catch (err: any) {
+            vscode.window.showErrorMessage(`Failed to update context size: ${err.message}`);
+        }
+    }),
+    vscode.commands.registerCommand('serenity.setGpuLayers', async () => {
+        const input = await vscode.window.showInputBox({
+            prompt: 'Enter GPU Layer Offload Count (-1 for Auto/Dynamic VRAM Guard, 0 for CPU only, or any layer count)',
+            placeHolder: '-1 (Auto), 0 (CPU), or any integer (e.g. 33, 60)',
+            validateInput: (v) => {
+                const clean = v.trim().toLowerCase();
+                if (clean === 'auto' || clean === '-1') {
+                    return null;
                 }
-            } catch (err: any) {
-                vscode.window.showErrorMessage(`Memory management error: ${err.message}`);
+                if (!isNaN(Number(clean)) && Number(clean) >= 0) {
+                    return null;
+                }
+                return 'Must be "Auto", "-1", or an integer >= 0';
             }
-        }),
-        vscode.commands.registerCommand('serenity.purgeSession', async () => {
-            try {
-                await axios.delete(`${API_BASE}/session/clear`);
-                vscode.window.showInformationMessage('🧹 Ephemeral session memories purged.');
-            } catch (err: any) {
-                vscode.window.showErrorMessage(`Failed to purge session: ${err.message}`);
-            }
-        }),
-        vscode.commands.registerCommand('serenity.setRoleModel', async () => {
-            const roles = [
-                { label: '👑 Supervisor (Low Effort)', key: 'supervisor_low', desc: 'Fast, token-efficient (8 max steps)' },
-                { label: '👑 Supervisor (High Effort)', key: 'supervisor_high', desc: 'Deep reasoning (25 max steps)' },
-                { label: '⚡ Orchestrator (Turbo Effort)', key: 'orchestrator_turbo', desc: 'Autonomous multi-turn loop (100 max steps)' },
-                { label: '🛠️ Worker 1 (Architecture & Reasoning)', key: 'w1_reasoning', desc: 'Complex reasoning & system architecture' },
-                { label: '💻 Worker 2 (Heavy Code Synthesis)', key: 'w2_code', desc: 'Precise code writing and file editing' },
-                { label: '⚡ Worker 3 (Fast Utilities & Scripts)', key: 'w3_fast', desc: 'Fast file inspection and execution' },
-                { label: '🧩 Worker 4 (Specialized Worker)', key: 'w4_specialized', desc: 'Secondary specialized tasks' },
-                { label: '✍️ FIM (Inline Autocomplete)', key: 'fim', desc: 'Fast fill-in-the-middle autocomplete' }
+        });
+        if (input === undefined) { return; }
+
+        const clean = input.trim().toLowerCase();
+        const layers = (clean === 'auto' || clean === '-1') ? -1 : parseInt(clean, 10);
+
+        try {
+            await axios.post(`${API_BASE}/config`, { gpu_layers: layers });
+            const label = layers === -1 ? 'Auto (Dynamic VRAM Guard)' : `${layers} layers`;
+            vscode.window.showInformationMessage(`⚡ GPU Layer Offload set to: ${label}`);
+            await updateStatusBar();
+        } catch (err: any) {
+            vscode.window.showErrorMessage(`Failed to update GPU layers: ${err.message}`);
+        }
+    }),
+    vscode.commands.registerCommand('serenity.setReasoningStrength', async () => {
+        const choice = await vscode.window.showQuickPick([
+            { label: 'Low', description: 'Concise thoughts, minimal intermediate token generation', value: 'low' },
+            { label: 'Medium', description: 'Balanced step-by-step reasoning and verification', value: 'medium' },
+            { label: 'High', description: 'Deep architectural reasoning, edge case analysis', value: 'high' },
+            { label: 'XHigh', description: 'Exhaustive multi-perspective breakdown and validation', value: 'xhigh' }
+        ], { placeHolder: 'Select Reasoning Strength (Thought Depth)' });
+        if (!choice) { return; }
+
+        try {
+            await axios.post(`${API_BASE}/config`, { reasoning_strength: choice.value });
+            vscode.window.showInformationMessage(`💭 Reasoning Strength set to: ${choice.label}`);
+            await updateStatusBar();
+        } catch (err: any) {
+            vscode.window.showErrorMessage(`Failed to update reasoning strength: ${err.message}`);
+        }
+    }),
+    vscode.commands.registerCommand('serenity.setLimitTier', async () => {
+        const choice = await vscode.window.showQuickPick([
+            { label: 'Default (16 turns)', description: 'Standard balanced execution loop cap', value: 'default' },
+            { label: 'Low (8 turns)', description: 'Fast token-efficient single-task turn cap', value: 'low' },
+            { label: 'Medium (25 turns)', description: 'Multi-step planning and editing turn cap', value: 'medium' },
+            { label: 'High (50 turns)', description: 'Complex deep-dive refactoring turn cap', value: 'high' },
+            { label: '⚡ Autonomy (Unlimited)', description: 'Unrestricted 1000+ loops, auto-continue active, max subagents', value: 'autonomy' }
+        ], { placeHolder: 'Select Execution Limit Tier' });
+        if (!choice) { return; }
+
+        try {
+            await axios.post(`${API_BASE}/config`, { limit_tier: choice.value });
+            vscode.window.showInformationMessage(`🎯 Limit Tier set to: ${choice.label}`);
+            await updateStatusBar();
+        } catch (err: any) {
+            vscode.window.showErrorMessage(`Failed to update limit tier: ${err.message}`);
+        }
+    }),
+    vscode.commands.registerCommand('serenity.manageMemory', async () => {
+        try {
+            const memRes = await axios.get(`${API_BASE}/memory`);
+            const memories = memRes.data?.memories || [];
+            const items: vscode.QuickPickItem[] = [
+                { label: '➕ Store New Memory...', description: 'Add a persistent architectural fact or preference' },
+                { label: '🧹 Purge All Long-Term Memories', description: `Delete all ${memories.length} entries from database` }
             ];
-
-            const rolePick = await vscode.window.showQuickPick(
-                roles.map(r => ({ label: r.label, description: r.desc, key: r.key })),
-                { placeHolder: 'Select Role / Effort Level to Assign Model' }
-            );
-            if (!rolePick) { return; }
-
-            try {
-                const modelsRes = await axios.get(`${API_BASE}/models`);
-                interface ModelQuickPickItem extends vscode.QuickPickItem {
-                    modelId: string;
-                }
-                const modelsList = modelsRes.data?.models || [];
-                const modelPicks: ModelQuickPickItem[] = modelsList.map((m: any) => ({
-                    label: m.name || m.id,
-                    description: `ID: ${m.id}`,
-                    modelId: m.id
-                }));
-
-                if (modelPicks.length === 0) {
-                    vscode.window.showWarningMessage('No local models found to assign.');
-                    return;
-                }
-
-                const chosenModel = await vscode.window.showQuickPick<ModelQuickPickItem>(modelPicks, {
-                    placeHolder: `Select Model to assign to ${rolePick.label}`
+            memories.forEach((m: any) => {
+                items.push({
+                    label: `[${(m.category || 'general').toUpperCase()}] ${m.key}`,
+                    description: m.content
                 });
-                if (!chosenModel) { return; }
-
-                await axios.post(`${API_BASE}/config`, {
-                    roles: { [rolePick.key]: chosenModel.modelId }
-                });
-                vscode.window.showInformationMessage(`🎭 Assigned '${chosenModel.label}' to ${rolePick.label}`);
-                await updateStatusBar();
-            } catch (err: any) {
-                vscode.window.showErrorMessage(`Failed to assign model: ${err.message}`);
-            }
-        }),
-        vscode.commands.registerCommand('serenity.toggleAutoContinue', async () => {
-            try {
-                const cfgRes = await axios.get(`${API_BASE}/config`);
-                const currentAuto = cfgRes.data?.auto_continue || false;
-                const newAuto = !currentAuto;
-                await axios.post(`${API_BASE}/config`, { auto_continue: newAuto });
-                const statusStr = newAuto ? 'ENABLED (Unlimited Iteration up to 1000 loops)' : 'DISABLED (Standard step caps)';
-                vscode.window.showInformationMessage(`♾️ Auto-Continue ${statusStr}`);
-                await updateStatusBar();
-            } catch (err: any) {
-                vscode.window.showErrorMessage(`Failed to toggle Auto-Continue: ${err.message}`);
-            }
-        }),
-        vscode.commands.registerCommand('serenity.addModelFolder', async () => {
-            const folderUri = await vscode.window.showOpenDialog({
-                canSelectFiles: false,
-                canSelectFolders: true,
-                canSelectMany: false,
-                openLabel: 'Select Model Folder'
-            });
-            if (folderUri && folderUri.length > 0) {
-                const folderPath = folderUri[0].fsPath;
-                try {
-                    await axios.post(`${API_BASE}/config`, { custom_models_dir: folderPath });
-                    const config = vscode.workspace.getConfiguration('serenitydev');
-                    await config.update('modelsPath', folderPath, vscode.ConfigurationTarget.Global);
-                    vscode.window.showInformationMessage(`📁 Added custom model folder: ${folderPath}`);
-                    await updateStatusBar();
-                } catch (err: any) {
-                    vscode.window.showErrorMessage(`Failed to add model folder: ${err.message}`);
-                }
-            }
-        }),
-        vscode.commands.registerCommand('serenity.showMenu', async () => {
-            const options = [
-                '🚀 Start SerenityDev Server',
-                '🎯 Select Active Model...',
-                '💭 Set Reasoning Strength (Thoughts)...',
-                '🎯 Set Limit Tier (Execution Bounds)...',
-                '🧠 Manage Long-Term Memory...',
-                '🧹 Purge Current Session Memory',
-                '🔍 Scan & Detect Local GGUF Models',
-                '🎭 Assign Models to Roles / Effort Levels...',
-                '♾️ Toggle Auto-Continue (Unlimited Iteration)',
-                'ℹ️ Explain SerenityDev Architecture',
-                '🔄 Restart Server',
-                '🧹 Unload Model (Free VRAM)',
-                '⚙️ Set K/V Cache Quantization...',
-                '📐 Set Context Window Size...',
-                '⚡ Set GPU Layer Offload (Text Box Input)...',
-                '⏸️ Pause Server',
-                '▶️ Resume Server',
-                '📁 Add Custom GGUF Model Folder...'
-            ];
-            const selection = await vscode.window.showQuickPick(options, {
-                placeHolder: 'SerenityDev Server & Orchestration Control Panel'
             });
 
+            const selection = await vscode.window.showQuickPick(items, {
+                placeHolder: `Long-Term Memory Database (${memories.length} entries)`
+            });
             if (!selection) { return; }
 
-            if (selection.includes('Start SerenityDev Server')) {
-                vscode.commands.executeCommand('serenity.startServer');
-            } else if (selection.includes('Select Active Model')) {
-                vscode.commands.executeCommand('serenity.selectModel');
-            } else if (selection.includes('Set Reasoning Strength')) {
-                vscode.commands.executeCommand('serenity.setReasoningStrength');
-            } else if (selection.includes('Set Limit Tier')) {
-                vscode.commands.executeCommand('serenity.setLimitTier');
-            } else if (selection.includes('Manage Long-Term Memory')) {
-                vscode.commands.executeCommand('serenity.manageMemory');
-            } else if (selection.includes('Purge Current Session')) {
-                vscode.commands.executeCommand('serenity.purgeSession');
-            } else if (selection.includes('Scan & Detect')) {
-                vscode.commands.executeCommand('serenity.scanModels');
-            } else if (selection.includes('Explain SerenityDev')) {
-                vscode.commands.executeCommand('serenity.explainPlanning');
-            } else if (selection.includes('Assign Models to Roles')) {
-                vscode.commands.executeCommand('serenity.setRoleModel');
-            } else if (selection.includes('Toggle Auto-Continue')) {
-                vscode.commands.executeCommand('serenity.toggleAutoContinue');
-            } else if (selection.includes('Restart Server')) {
-                vscode.commands.executeCommand('serenity.restartServer');
-            } else if (selection.includes('Unload Model')) {
-                vscode.commands.executeCommand('serenity.unloadModel');
-            } else if (selection.includes('Set K/V Cache')) {
-                vscode.commands.executeCommand('serenity.setKVCache');
-            } else if (selection.includes('Set Context Window')) {
-                vscode.commands.executeCommand('serenity.setContextSize');
-            } else if (selection.includes('Set GPU Layer')) {
-                vscode.commands.executeCommand('serenity.setGpuLayers');
-            } else if (selection.includes('Pause Server')) {
-                try {
-                    await axios.post(`${API_BASE}/control/pause`);
-                    vscode.window.showWarningMessage('⏸️ Serenity Server Paused');
-                    await updateStatusBar();
-                } catch (err: any) {
-                    vscode.window.showErrorMessage(`Failed to pause server: ${err.message}`);
+            if (selection.label.startsWith('➕')) {
+                const keyInput = await vscode.window.showInputBox({ prompt: 'Memory Key (e.g. preferred_framework, auth_pattern)' });
+                if (!keyInput) { return; }
+                const catInput = await vscode.window.showQuickPick(['architecture', 'decisions', 'code_patterns', 'preferences', 'general'], { placeHolder: 'Select Category' });
+                if (!catInput) { return; }
+                const contentInput = await vscode.window.showInputBox({ prompt: 'Memory Content to persist across agent turns' });
+                if (!contentInput) { return; }
+                await axios.post(`${API_BASE}/memory`, { key: keyInput, category: catInput, content: contentInput });
+                vscode.window.showInformationMessage(`🧠 Saved persistent memory: ${keyInput}`);
+            } else if (selection.label.startsWith('🧹')) {
+                const confirm = await vscode.window.showWarningMessage('Are you sure you want to purge all long-term memories?', { modal: true }, 'Purge All');
+                if (confirm === 'Purge All') {
+                    await axios.delete(`${API_BASE}/memory`);
+                    vscode.window.showInformationMessage('🧠 Purged all long-term memories.');
                 }
-            } else if (selection.includes('Resume Server')) {
-                try {
-                    await axios.post(`${API_BASE}/control/resume`);
-                    vscode.window.showInformationMessage('▶️ Serenity Server Resumed');
-                    await updateStatusBar();
-                } catch (err: any) {
-                    vscode.window.showErrorMessage(`Failed to resume server: ${err.message}`);
+            } else {
+                const rawKey = selection.label.split('] ')[1] || selection.label;
+                const action = await vscode.window.showQuickPick(['Delete Memory', 'Keep / Cancel'], { placeHolder: `Action for memory '${rawKey}'` });
+                if (action === 'Delete Memory') {
+                    await axios.delete(`${API_BASE}/memory/${encodeURIComponent(rawKey)}`);
+                    vscode.window.showInformationMessage(`🗑️ Deleted memory: ${rawKey}`);
                 }
-            } else if (selection.includes('Add Custom GGUF')) {
-                vscode.commands.executeCommand('serenity.addModelFolder');
             }
-        })
-    );
+        } catch (err: any) {
+            vscode.window.showErrorMessage(`Memory management error: ${err.message}`);
+        }
+    }),
+    vscode.commands.registerCommand('serenity.purgeSession', async () => {
+        try {
+            await axios.delete(`${API_BASE}/session/clear`);
+            vscode.window.showInformationMessage('🧹 Ephemeral session memories purged.');
+        } catch (err: any) {
+            vscode.window.showErrorMessage(`Failed to purge session: ${err.message}`);
+        }
+    }),
+    vscode.commands.registerCommand('serenity.setRoleModel', async () => {
+        const roles = [
+            { label: '👑 Supervisor (Low Effort)', key: 'supervisor_low', desc: 'Fast, token-efficient (8 max steps)' },
+            { label: '👑 Supervisor (High Effort)', key: 'supervisor_high', desc: 'Deep reasoning (25 max steps)' },
+            { label: '⚡ Orchestrator (Turbo Effort)', key: 'orchestrator_turbo', desc: 'Autonomous multi-turn loop (100 max steps)' },
+            { label: '🛠️ Worker 1 (Architecture & Reasoning)', key: 'w1_reasoning', desc: 'Complex reasoning & system architecture' },
+            { label: '💻 Worker 2 (Heavy Code Synthesis)', key: 'w2_code', desc: 'Precise code writing and file editing' },
+            { label: '⚡ Worker 3 (Fast Utilities & Scripts)', key: 'w3_fast', desc: 'Fast file inspection and execution' },
+            { label: '🧩 Worker 4 (Specialized Worker)', key: 'w4_specialized', desc: 'Secondary specialized tasks' },
+            { label: '✍️ FIM (Inline Autocomplete)', key: 'fim', desc: 'Fast fill-in-the-middle autocomplete' }
+        ];
 
-    const interval = setInterval(updateStatusBar, 5000);
-    context.subscriptions.push({ dispose: () => clearInterval(interval) });
-    updateStatusBar();
-    ensureServerStarted(context);
+        const rolePick = await vscode.window.showQuickPick(
+            roles.map(r => ({ label: r.label, description: r.desc, key: r.key })),
+            { placeHolder: 'Select Role / Effort Level to Assign Model' }
+        );
+        if (!rolePick) { return; }
+
+        try {
+            const modelsRes = await axios.get(`${API_BASE}/models`);
+            interface ModelQuickPickItem extends vscode.QuickPickItem {
+                modelId: string;
+            }
+            const modelsList = modelsRes.data?.models || [];
+            const modelPicks: ModelQuickPickItem[] = modelsList.map((m: any) => ({
+                label: m.name || m.id,
+                description: `ID: ${m.id}`,
+                modelId: m.id
+            }));
+
+            if (modelPicks.length === 0) {
+                vscode.window.showWarningMessage('No local models found to assign.');
+                return;
+            }
+
+            const chosenModel = await vscode.window.showQuickPick<ModelQuickPickItem>(modelPicks, {
+                placeHolder: `Select Model to assign to ${rolePick.label}`
+            });
+            if (!chosenModel) { return; }
+
+            await axios.post(`${API_BASE}/config`, {
+                roles: { [rolePick.key]: chosenModel.modelId }
+            });
+            vscode.window.showInformationMessage(`🎭 Assigned '${chosenModel.label}' to ${rolePick.label}`);
+            await updateStatusBar();
+        } catch (err: any) {
+            vscode.window.showErrorMessage(`Failed to assign model: ${err.message}`);
+        }
+    }),
+    vscode.commands.registerCommand('serenity.toggleAutoContinue', async () => {
+        try {
+            const cfgRes = await axios.get(`${API_BASE}/config`);
+            const currentAuto = cfgRes.data?.auto_continue || false;
+            const newAuto = !currentAuto;
+            await axios.post(`${API_BASE}/config`, { auto_continue: newAuto });
+            const statusStr = newAuto ? 'ENABLED (Unlimited Iteration up to 1000 loops)' : 'DISABLED (Standard step caps)';
+            vscode.window.showInformationMessage(`♾️ Auto-Continue ${statusStr}`);
+            await updateStatusBar();
+        } catch (err: any) {
+            vscode.window.showErrorMessage(`Failed to toggle Auto-Continue: ${err.message}`);
+        }
+    }),
+    vscode.commands.registerCommand('serenity.addModelFolder', async () => {
+        const folderUri = await vscode.window.showOpenDialog({
+            canSelectFiles: false,
+            canSelectFolders: true,
+            canSelectMany: false,
+            openLabel: 'Select Model Folder'
+        });
+        if (folderUri && folderUri.length > 0) {
+            const folderPath = folderUri[0].fsPath;
+            try {
+                await axios.post(`${API_BASE}/config`, { custom_models_dir: folderPath });
+                const config = vscode.workspace.getConfiguration('serenitydev');
+                await config.update('modelsPath', folderPath, vscode.ConfigurationTarget.Global);
+                vscode.window.showInformationMessage(`📁 Added custom model folder: ${folderPath}`);
+                await updateStatusBar();
+            } catch (err: any) {
+                vscode.window.showErrorMessage(`Failed to add model folder: ${err.message}`);
+            }
+        }
+    }),
+    vscode.commands.registerCommand('serenity.showMenu', async () => {
+        const options = [
+            '🚀 Start SerenityDev Server',
+            '🎯 Select Active Model...',
+            '💭 Set Reasoning Strength (Thoughts)...',
+            '🎯 Set Limit Tier (Execution Bounds)...',
+            '🧠 Manage Long-Term Memory...',
+            '🧹 Purge Current Session Memory',
+            '🔍 Scan & Detect Local GGUF Models',
+            '🎭 Assign Models to Roles / Effort Levels...',
+            '♾️ Toggle Auto-Continue (Unlimited Iteration)',
+            'ℹ️ Explain SerenityDev Architecture',
+            '🔄 Restart Server',
+            '🧹 Unload Model (Free VRAM)',
+            '⚙️ Set K/V Cache Quantization...',
+            '📐 Set Context Window Size...',
+            '⚡ Set GPU Layer Offload (Text Box Input)...',
+            '⏸️ Pause Server',
+            '▶️ Resume Server',
+            '📁 Add Custom GGUF Model Folder...'
+        ];
+        const selection = await vscode.window.showQuickPick(options, {
+            placeHolder: 'SerenityDev Server & Orchestration Control Panel'
+        });
+
+        if (!selection) { return; }
+
+        if (selection.includes('Start SerenityDev Server')) {
+            vscode.commands.executeCommand('serenity.startServer');
+        } else if (selection.includes('Select Active Model')) {
+            vscode.commands.executeCommand('serenity.selectModel');
+        } else if (selection.includes('Set Reasoning Strength')) {
+            vscode.commands.executeCommand('serenity.setReasoningStrength');
+        } else if (selection.includes('Set Limit Tier')) {
+            vscode.commands.executeCommand('serenity.setLimitTier');
+        } else if (selection.includes('Manage Long-Term Memory')) {
+            vscode.commands.executeCommand('serenity.manageMemory');
+        } else if (selection.includes('Purge Current Session')) {
+            vscode.commands.executeCommand('serenity.purgeSession');
+        } else if (selection.includes('Scan & Detect')) {
+            vscode.commands.executeCommand('serenity.scanModels');
+        } else if (selection.includes('Explain SerenityDev')) {
+            vscode.commands.executeCommand('serenity.explainPlanning');
+        } else if (selection.includes('Assign Models to Roles')) {
+            vscode.commands.executeCommand('serenity.setRoleModel');
+        } else if (selection.includes('Toggle Auto-Continue')) {
+            vscode.commands.executeCommand('serenity.toggleAutoContinue');
+        } else if (selection.includes('Restart Server')) {
+            vscode.commands.executeCommand('serenity.restartServer');
+        } else if (selection.includes('Unload Model')) {
+            vscode.commands.executeCommand('serenity.unloadModel');
+        } else if (selection.includes('Set K/V Cache')) {
+            vscode.commands.executeCommand('serenity.setKVCache');
+        } else if (selection.includes('Set Context Window')) {
+            vscode.commands.executeCommand('serenity.setContextSize');
+        } else if (selection.includes('Set GPU Layer')) {
+            vscode.commands.executeCommand('serenity.setGpuLayers');
+        } else if (selection.includes('Pause Server')) {
+            try {
+                await axios.post(`${API_BASE}/control/pause`);
+                vscode.window.showWarningMessage('⏸️ Serenity Server Paused');
+                await updateStatusBar();
+            } catch (err: any) {
+                vscode.window.showErrorMessage(`Failed to pause server: ${err.message}`);
+            }
+        } else if (selection.includes('Resume Server')) {
+            try {
+                await axios.post(`${API_BASE}/control/resume`);
+                vscode.window.showInformationMessage('▶️ Serenity Server Resumed');
+                await updateStatusBar();
+            } catch (err: any) {
+                vscode.window.showErrorMessage(`Failed to resume server: ${err.message}`);
+            }
+        } else if (selection.includes('Add Custom GGUF')) {
+            vscode.commands.executeCommand('serenity.addModelFolder');
+        }
+    })
+);
+
+context.subscriptions.push(
+    vscode.commands.registerCommand('serenity.autoDetectHardware', async () => {
+        try {
+            const res = await axios.post(`${API_BASE}/hardware/auto_detect`, { apply: true }, { timeout: 10000 });
+            const r = res.data?.report || {};
+            vscode.window.showInformationMessage(
+                `⚡ Auto-Detect Applied: ${r.gpu_layers ?? '?'} layers, Ctx ${r.recommended_ctx ?? '?'}, K/V=${r.cache_type_k ?? 'f16'}/${r.cache_type_v ?? 'f16'}, Threads=${r.optimal_threads ?? '?'}`
+            );
+            await updateStatusBar();
+        } catch (err: any) {
+            vscode.window.showErrorMessage(`Hardware Auto-Detect failed: ${getErrorMessage(err)}`);
+        }
+    }),
+    vscode.commands.registerCommand('serenity.toggleOfflineMode', async () => {
+        try {
+            const cfgRes = await axios.get(`${API_BASE}/config`, { timeout: 3000 });
+            const nextState = !Boolean(cfgRes.data?.offline_mode);
+            await axios.post(`${API_BASE}/security/offline`, { enabled: nextState }, { timeout: 3000 });
+            vscode.window.showInformationMessage(`🛡️ Air-Gap Offline Mode ${nextState ? 'ENABLED' : 'DISABLED'}`);
+            await updateStatusBar();
+        } catch (err: any) {
+            vscode.window.showErrorMessage(`Failed to toggle Offline Mode: ${getErrorMessage(err)}`);
+        }
+    }),
+    vscode.commands.registerCommand('serenity.setAutonomyLevel', async () => {
+        const items = [
+            '0 - Observe (Read-Only)',
+            '1 - Burn (Minimal Writes, No Cmds)',
+            '2 - Simmer (Scoped Edits, No Cmds)',
+            '3 - Bake (Standard Edits + Cmds)',
+            '4 - Slow Cooker (Deep Architecture)',
+            '5 - Furnace (Rigorous Verification)',
+            '6 - Transcendent (Multi-Worker)',
+            '7 - Deep Cook (Full Autonomy)'
+        ];
+        const pick = await vscode.window.showQuickPick(items, { placeHolder: 'Select Autonomy Level (0-7)' });
+        if (!pick) { return; }
+        const lvl = parseInt(pick.charAt(0), 10);
+        try {
+            await axios.post(`${API_BASE}/config`, { autonomy_level: lvl });
+            vscode.window.showInformationMessage(`🤖 Autonomy Level set to L${lvl}`);
+            await updateStatusBar();
+        } catch (err: any) {
+            vscode.window.showErrorMessage(`Failed to set Autonomy Level: ${getErrorMessage(err)}`);
+        }
+    }),
+    vscode.commands.registerCommand('serenity.setRepeatDetection', async () => {
+        const pick = await vscode.window.showQuickPick(['lazy', 'hyper', 'off'], {
+            placeHolder: 'Select Tool Repeat Detection Mode'
+        });
+        if (!pick) { return; }
+        try {
+            await axios.post(`${API_BASE}/config`, { repeat_detection: pick });
+            vscode.window.showInformationMessage(`🔁 Repeat Detection: ${pick.toUpperCase()}`);
+        } catch (err: any) {
+            vscode.window.showErrorMessage(`Failed to set Repeat Detection: ${getErrorMessage(err)}`);
+        }
+    }),
+    vscode.commands.registerCommand('serenity.setPermissionLevel', async () => {
+        const pick = await vscode.window.showQuickPick([
+            { label: 'Read-Only (Observe)', description: 'No file edits or terminal commands', value: 'read_only' },
+            { label: 'Edit Files (No Commands)', description: 'Allow file edits, block terminal commands', value: 'edit' },
+            { label: 'Ask Before Commands', description: 'Allow file edits, prompt modal for non-allowlisted commands', value: 'ask_command' },
+            { label: 'Full Auto', description: 'Autonomous file edits and safe commands', value: 'full_auto' }
+        ], { placeHolder: 'Select Serenity Permission Level' });
+        if (!pick) { return; }
+        try {
+            await axios.post(`${API_BASE}/config`, { permission_level: pick.value });
+            vscode.window.showInformationMessage(`🛡️ Permission Level: ${pick.label}`);
+            await updateStatusBar();
+        } catch (err: any) {
+            vscode.window.showErrorMessage(`Failed to set Permission Level: ${getErrorMessage(err)}`);
+        }
+    }),
+    vscode.commands.registerCommand('serenity.toggleWorkflow', async () => {
+        try {
+            const cfgRes = await axios.get(`${API_BASE}/config`, { timeout: 3000 });
+            const nextVal = !Boolean(cfgRes.data?.workflow_enabled);
+            await axios.post(`${API_BASE}/config`, { workflow_enabled: nextVal });
+            vscode.window.showInformationMessage(`📋 5-Stage Workflow ${nextVal ? 'ENABLED' : 'DISABLED'}`);
+        } catch (err: any) {
+            vscode.window.showErrorMessage(`Failed to toggle Workflow: ${getErrorMessage(err)}`);
+        }
+    })
+);
+
+const interval = setInterval(updateStatusBar, 5000);
+context.subscriptions.push({ dispose: () => clearInterval(interval) });
+updateStatusBar();
+ensureServerStarted(context);
 }
 
 class SerenityChatProvider implements vscode.WebviewViewProvider {
@@ -1176,6 +1373,19 @@ class SerenityChatProvider implements vscode.WebviewViewProvider {
         this._sessionId = this._generateSessionId();
     }
 
+    public submitPromptFromCommand(prompt: string): void {
+        if (this._view) {
+            this._view.show?.(true);
+            this._view.webview.postMessage({ type: 'injectAndSend', value: prompt });
+        } else {
+            void vscode.commands.executeCommand('serenity.chatView.focus').then(() => {
+                setTimeout(() => {
+                    this._view?.webview.postMessage({ type: 'injectAndSend', value: prompt });
+                }, 400);
+            });
+        }
+    }
+
     public resolveWebviewView(
         webviewView: vscode.WebviewView,
         context: vscode.WebviewViewResolveContext,
@@ -1192,46 +1402,117 @@ class SerenityChatProvider implements vscode.WebviewViewProvider {
 
         webviewView.webview.onDidReceiveMessage(async (data: any) => {
             if (data.type === 'sendQuery') {
-                let statusInterval: NodeJS.Timeout | undefined;
                 try {
                     await ensureServerStarted(this._context);
-                    statusInterval = setInterval(async () => {
-                        try {
-                            const statusRes = await axios.get(`${API_BASE}/status`, { timeout: 1000 });
-                            const statusData = statusRes.data;
-                            if (statusData.logs && statusData.logs.length > 0) {
-                                this._view?.webview.postMessage({
-                                    type: 'updateStatus',
-                                    logs: statusData.logs.slice(-5)
-                                });
-                            }
-                        } catch (e) { }
-                    }, 800);
-
+                    const pillCtx = await resolveContextPills(String(data.value || ''));
                     const postPayload: any = {
-                        prompt: data.value,
+                        prompt: pillCtx.cleanPrompt,
+                        context: pillCtx.contextText,
                         session_id: this._sessionId,
                         workspace_dir: vscode.workspace.workspaceFolders?.[0]?.uri.fsPath || ''
                     };
                     if (data.model) {
                         postPayload.model = data.model;
                     }
-                    const response = await axios.post(ASK_URL, postPayload, { timeout: 300000 });
+                    const streamId = `turn_${Date.now()}_${randomBytes(3).toString('hex')}`;
+                    this._view?.webview.postMessage({ type: 'streamStart', streamId });
 
-                    this._view?.webview.postMessage({
-                        type: 'addResponse',
-                        value: response.data.answer,
-                        routing: response.data.routing
+                    await new Promise<void>((resolve, reject) => {
+                        const u = new URL(`${SERVER_BASE}/ask_stream`);
+                        const bodyStr = JSON.stringify(postPayload);
+                        const authToken = process.env.SERENITY_MCP_TOKEN || vscode.workspace.getConfiguration('serenitydev').get<string>('mcpToken')?.trim();
+                        let sseBuf = '';
+                        const req = http.request({
+                            hostname: u.hostname,
+                            port: Number(u.port || 80),
+                            path: `${u.pathname}${u.search}`,
+                            method: 'POST',
+                            headers: {
+                                'Content-Type': 'application/json',
+                                ...(authToken ? { 'Authorization': `Bearer ${authToken}` } : {}),
+                                'Content-Length': Buffer.byteLength(bodyStr)
+                            }
+                        }, (res) => {
+                            if ((res.statusCode || 0) >= 400) {
+                                reject(new Error(`Server returned HTTP ${res.statusCode}`));
+                                res.resume();
+                                return;
+                            }
+                            res.on('data', (chunk: Buffer) => {
+                                sseBuf += chunk.toString('utf8');
+                                const lines = sseBuf.split(/\r?\n/);
+                                sseBuf = lines.pop() ?? '';
+                                for (const line of lines) {
+                                    parseSseLine(line, (ev: any) => {
+                                        if (!ev || typeof ev !== 'object') { return; }
+                                        if (ev.type === 'thought' && ev.content) {
+                                            this._view?.webview.postMessage({ type: 'streamThought', streamId, content: ev.content });
+                                        } else if (ev.type === 'content' && ev.content) {
+                                            this._view?.webview.postMessage({ type: 'streamContent', streamId, content: ev.content });
+                                        } else if (ev.type === 'progress' && ev.text) {
+                                            this._view?.webview.postMessage({ type: 'streamProgress', streamId, text: ev.text });
+                                        } else if (ev.type === 'edit_proof') {
+                                            if (ev.backup_id && ev.file_path) {
+                                                trackPendingEdit(ev.backup_id, ev.file_path);
+                                            }
+                                            this._view?.webview.postMessage({
+                                                type: 'streamProof',
+                                                streamId,
+                                                proof: ev.proof,
+                                                backupId: ev.backup_id,
+                                                filePath: ev.file_path
+                                            });
+                                        } else if (ev.type === 'token_budget') {
+                                            this._view?.webview.postMessage({
+                                                type: 'tokenBudget',
+                                                promptTokens: ev.prompt_tokens,
+                                                contextWindow: ev.context_window
+                                            });
+                                        } else if (ev.type === 'checkpoint_created' && ev.checkpoint) {
+                                            this._view?.webview.postMessage({
+                                                type: 'checkpointCreated',
+                                                streamId,
+                                                checkpoint: ev.checkpoint
+                                            });
+                                        } else if (ev.type === 'verification_failed') {
+                                            this._view?.webview.postMessage({
+                                                type: 'streamProgress',
+                                                streamId,
+                                                text: `⚠️ Post-Edit Check (${ev.file_path || ''}): ${(ev.errors || []).length} error(s) injected for self-fix`
+                                            });
+                                        } else if (ev.type === 'command_approval_request') {
+                                            void handleCommandApprovalRequest(ev);
+                                        } else if (ev.type === 'done') {
+                                            this._view?.webview.postMessage({ type: 'streamDone', streamId, routing: ev.routing });
+                                        }
+                                    });
+                                }
+                            });
+                            res.on('end', () => {
+                                if (sseBuf.trim()) {
+                                    parseSseLine(sseBuf, (ev: any) => {
+                                        if (ev?.type === 'done') {
+                                            this._view?.webview.postMessage({ type: 'streamDone', streamId, routing: ev.routing });
+                                        }
+                                    });
+                                }
+                                resolve();
+                            });
+                            res.on('error', reject);
+                        });
+                        req.on('error', reject);
+                        req.setTimeout(300000, () => {
+                            req.destroy(new Error('SerenityDev stream timed out after 300s'));
+                        });
+                        req.write(bodyStr);
+                        req.end();
                     });
                 } catch (err: any) {
                     this._view?.webview.postMessage({
                         type: 'addError',
-                        value: err.message || 'Inference pipeline failure.'
+                        value: getErrorMessage(err) || 'Inference pipeline failure.'
                     });
                 } finally {
-                    if (statusInterval) {
-                        clearInterval(statusInterval);
-                    }
                     this._view?.webview.postMessage({ type: 'statusDone' });
                 }
             } else if (data.type === 'clearSession') {
@@ -1244,6 +1525,38 @@ class SerenityChatProvider implements vscode.WebviewViewProvider {
                 vscode.commands.executeCommand('serenity.revertEdit', data.backupId);
             } else if (data.type === 'keepEdit') {
                 vscode.commands.executeCommand('serenity.keepEdit', data.backupId);
+            } else if (data.type === 'reviewEditDiff') {
+                vscode.commands.executeCommand('serenity.reviewEditDiff', data.backupId, data.filePath);
+            } else if (data.type === 'restoreCheckpoint') {
+                vscode.commands.executeCommand('serenity.restoreCheckpoint', data.checkpointId);
+            } else if (data.type === 'compactSession') {
+                try {
+                    const compRes = await axios.post(`${API_BASE}/session/${this._sessionId}/compact`, {}, { timeout: 4000 });
+                    vscode.window.showInformationMessage(`🗜️ Compacted session (${compRes.data?.before ?? 0} → ${compRes.data?.after ?? 0} turns).`);
+                } catch (err: any) {
+                    vscode.window.showErrorMessage(`Failed to compact session: ${err.message}`);
+                }
+            } else if (data.type === 'setPermissionLevel') {
+                try {
+                    await axios.post(`${API_BASE}/config`, { permission_level: data.value });
+                    await updateStatusBar();
+                    const updated = await axios.get(`${API_BASE}/config`);
+                    this._view?.webview.postMessage({ type: 'configLoaded', config: updated.data });
+                } catch (err: any) {
+                    vscode.window.showErrorMessage(`Failed to set permission level: ${err.message}`);
+                }
+            } else if (data.type === 'toggleWorkflow') {
+                try {
+                    const cfgRes = await axios.get(`${API_BASE}/config`);
+                    const nextVal = !Boolean(cfgRes.data?.workflow_enabled);
+                    await axios.post(`${API_BASE}/config`, { workflow_enabled: nextVal });
+                    const updated = await axios.get(`${API_BASE}/config`);
+                    this._view?.webview.postMessage({ type: 'configLoaded', config: updated.data });
+                } catch (err: any) {
+                    vscode.window.showErrorMessage(`Failed to toggle workflow: ${err.message}`);
+                }
+            } else if (data.type === 'openSettings') {
+                vscode.commands.executeCommand('serenity.openSettings');
             } else if (data.type === 'fetchConfig') {
                 try {
                     const cfgRes = await axios.get(`${API_BASE}/config`, { timeout: 2000 });
@@ -1330,6 +1643,59 @@ class SerenityChatProvider implements vscode.WebviewViewProvider {
                     this._view?.webview.postMessage({ type: 'configLoaded', config: updated.data });
                 } catch (err: any) {
                     vscode.window.showErrorMessage(`Failed to toggle auto-continue: ${err.message}`);
+                }
+            } else if (data.type === 'setAutonomyLevel') {
+                try {
+                    const lvl = parseInt(data.level, 10);
+                    await axios.post(`${API_BASE}/config`, { autonomy_level: lvl });
+                    await updateStatusBar();
+                    const updated = await axios.get(`${API_BASE}/config`);
+                    this._view?.webview.postMessage({ type: 'configLoaded', config: updated.data });
+                } catch (err: any) {
+                    vscode.window.showErrorMessage(`Failed to set autonomy level: ${err.message}`);
+                }
+            } else if (data.type === 'setRepeatDetection') {
+                try {
+                    await axios.post(`${API_BASE}/config`, { repeat_detection: data.value });
+                    const updated = await axios.get(`${API_BASE}/config`);
+                    this._view?.webview.postMessage({ type: 'configLoaded', config: updated.data });
+                } catch (err: any) {
+                    vscode.window.showErrorMessage(`Failed to set repeat detection: ${err.message}`);
+                }
+            } else if (data.type === 'toggleDynamicParams') {
+                try {
+                    const cfgRes = await axios.get(`${API_BASE}/config`);
+                    const nextVal = !Boolean(cfgRes.data?.dynamic_params ?? true);
+                    await axios.post(`${API_BASE}/config`, { dynamic_params: nextVal });
+                    const updated = await axios.get(`${API_BASE}/config`);
+                    this._view?.webview.postMessage({ type: 'configLoaded', config: updated.data });
+                } catch (err: any) {
+                    vscode.window.showErrorMessage(`Failed to toggle dynamic params: ${err.message}`);
+                }
+            } else if (data.type === 'autoDetectHardware') {
+                try {
+                    const res = await axios.post(`${API_BASE}/hardware/auto_detect`, { apply: true }, { timeout: 10000 });
+                    const r = res.data?.report || {};
+                    vscode.window.showInformationMessage(
+                        `⚡ Auto-Detect: ${r.gpu_layers ?? '?'} layers, Ctx ${r.recommended_ctx ?? '?'}, K/V=${r.cache_type_k ?? 'f16'}/${r.cache_type_v ?? 'f16'}`
+                    );
+                    await updateStatusBar();
+                    const updated = await axios.get(`${API_BASE}/config`);
+                    this._view?.webview.postMessage({ type: 'configLoaded', config: updated.data });
+                } catch (err: any) {
+                    vscode.window.showErrorMessage(`Auto-Detect failed: ${err.message}`);
+                }
+            } else if (data.type === 'toggleOfflineMode') {
+                try {
+                    const cfgRes = await axios.get(`${API_BASE}/config`);
+                    const nextVal = !Boolean(cfgRes.data?.offline_mode);
+                    await axios.post(`${API_BASE}/security/offline`, { enabled: nextVal });
+                    vscode.window.showInformationMessage(`🛡️ Air-Gap Mode ${nextVal ? 'ENABLED' : 'DISABLED'}`);
+                    await updateStatusBar();
+                    const updated = await axios.get(`${API_BASE}/config`);
+                    this._view?.webview.postMessage({ type: 'configLoaded', config: updated.data });
+                } catch (err: any) {
+                    vscode.window.showErrorMessage(`Failed to toggle Air-Gap mode: ${err.message}`);
                 }
             } else if (data.type === 'fetchMemories') {
                 try {
@@ -1595,11 +1961,22 @@ class SerenityChatProvider implements vscode.WebviewViewProvider {
                         </div>
                     </div>
 
-                    <!-- Controls Grid Row 2: KV Quant, Context, GPU Layers, Auto-Cont -->
+                    <!-- Controls Grid Row 2: KV Quant (K/V), Context, GPU Layers, Auto-Cont -->
                     <div class="controls-row">
                         <div class="control-group">
-                            <span class="control-label">KV Quant:</span>
-                            <select id="kvSelect" class="control-select" onchange="onKVChange(this)">
+                            <span class="control-label">K:</span>
+                            <select id="kvSelectK" class="control-select" onchange="onKVChange()">
+                                <option value="f16" selected>f16</option>
+                                <option value="q8_0">q8_0</option>
+                                <option value="q5_1">q5_1</option>
+                                <option value="q5_0">q5_0</option>
+                                <option value="q4_0">q4_0</option>
+                                <option value="turbo4_tcq">turbo4_tcq</option>
+                            </select>
+                        </div>
+                        <div class="control-group">
+                            <span class="control-label">V:</span>
+                            <select id="kvSelectV" class="control-select" onchange="onKVChange()">
                                 <option value="f16" selected>f16</option>
                                 <option value="q8_0">q8_0</option>
                                 <option value="q5_1">q5_1</option>
@@ -1627,6 +2004,31 @@ class SerenityChatProvider implements vscode.WebviewViewProvider {
                         </div>
                         <button id="autoContBtn" class="tool-btn" onclick="toggleAutoCont()" title="Toggle Auto-Continue unlimited loops">♾️ Auto-Cont</button>
                     </div>
+
+                    <!-- Controls Grid Row 3: Permission Level, 5-Stage Workflow, Repeat Guard, Auto-Param, Auto-Detect, Air-Gap -->
+                    <div class="controls-row">
+                        <div class="control-group" style="flex: 1.5;">
+                            <span class="control-label">Perm:</span>
+                            <select id="permissionSelect" class="control-select" onchange="onPermissionChange(this)">
+                                <option value="read_only">Read-Only (Observe)</option>
+                                <option value="edit">Edit Files (No Cmds)</option>
+                                <option value="ask_command" selected>Ask Before Cmds</option>
+                                <option value="full_auto">Full Auto</option>
+                            </select>
+                        </div>
+                        <div class="control-group" style="flex: 0.9;">
+                            <span class="control-label">Repeat:</span>
+                            <select id="repeatSelect" class="control-select" onchange="onRepeatChange(this)">
+                                <option value="lazy" selected>Lazy</option>
+                                <option value="hyper">Hyper</option>
+                                <option value="off">Off</option>
+                            </select>
+                        </div>
+                        <button id="workflowBtn" class="tool-btn" onclick="toggleWorkflow()" title="Optional 5-Stage Workflow (Plan -> Refine -> Execute -> Verify -> Test/Doc)">📋 Workflow</button>
+                        <button id="dynParamBtn" class="tool-btn active" onclick="toggleDynParams()" title="Toggle DynamicParamRegistry task-aware sampling">🎯 Auto-Param</button>
+                        <button class="tool-btn" onclick="runAutoDetect()" title="Auto-detect GPU/VRAM/KV optimal settings">⚡ Auto-Detect</button>
+                        <button id="airGapBtn" class="tool-btn" onclick="toggleAirGap()" title="Toggle Offline / Air-Gap network lock">🛡️ Air-Gap</button>
+                    </div>
                 </div>
 
                 <!-- Toolbar -->
@@ -1636,15 +2038,35 @@ class SerenityChatProvider implements vscode.WebviewViewProvider {
                     <button class="tool-btn" onclick="sendCmd('unloadModel')">🧹 Unload</button>
                     <button class="tool-btn" onclick="sendCmd('restartServer')">🔄 Restart</button>
                     <button class="tool-btn" onclick="sendCmd('scanModels')">🔍 Scan</button>
-                    <button class="tool-btn primary" onclick="sendCmd('explainPlanning')">ℹ️ Explain</button>
+                    <button class="tool-btn" onclick="openSettingsPanel()">⚙️ Settings</button>
+                    <button class="tool-btn" onclick="restoreCheckpoint()">⏪ Rollback</button>
                 </div>
                 
                 <!-- Chat Output -->
                 <div id="output">
                     <div class="msg agent">
                         <strong>SerenityDev:</strong> Core Initialized.<br/>
-                        <span style="opacity: 0.8; font-size: 10px;">Select a model or type queries below to execute multi-agent plans.</span>
+                        <span style="opacity: 0.8; font-size: 10px;">Select a model or type queries below. Use @file:, @folder:, @symbol:, @problems, @git, @terminal pills.</span>
                     </div>
+                </div>
+
+                <!-- Token Budget & Context Pills -->
+                <div style="display:flex; justify-content:space-between; align-items:center; gap:6px; margin-bottom:4px; font-size:10px;">
+                    <div style="display:flex; gap:3px; flex-wrap:wrap;">
+                        <button class="tool-btn" style="padding:1px 5px;" onclick="insertPill('@file:')">@file</button>
+                        <button class="tool-btn" style="padding:1px 5px;" onclick="insertPill('@folder:')">@folder</button>
+                        <button class="tool-btn" style="padding:1px 5px;" onclick="insertPill('@symbol:')">@symbol</button>
+                        <button class="tool-btn" style="padding:1px 5px;" onclick="insertPill('@problems ')">@problems</button>
+                        <button class="tool-btn" style="padding:1px 5px;" onclick="insertPill('@git ')">@git</button>
+                        <button class="tool-btn" style="padding:1px 5px;" onclick="insertPill('@terminal ')">@terminal</button>
+                    </div>
+                    <div style="display:flex; align-items:center; gap:4px; white-space:nowrap;">
+                        <span id="tokenBudgetText" style="opacity:0.85;">0 / 16384 tok</span>
+                        <button class="tool-btn" style="padding:1px 5px;" onclick="compactSession()" title="Compact conversation history">🗜️ Compact</button>
+                    </div>
+                </div>
+                <div style="height:3px; background:rgba(255,255,255,0.08); border-radius:2px; margin-bottom:5px; overflow:hidden;">
+                    <div id="tokenBudgetBar" style="height:100%; width:0%; background:#3b82f6; transition:width 0.25s ease;"></div>
                 </div>
                 
                 <!-- Input Area -->
@@ -1723,9 +2145,58 @@ class SerenityChatProvider implements vscode.WebviewViewProvider {
                     vscode.postMessage({ type: 'setLimitTier', value: selectEl.value });
                 }
 
-                function onKVChange(selectEl) {
-                    const val = selectEl.value;
-                    vscode.postMessage({ type: 'setKVCache', k: val, v: val });
+                function onKVChange() {
+                    const kEl = document.getElementById('kvSelectK');
+                    const vEl = document.getElementById('kvSelectV');
+                    vscode.postMessage({ type: 'setKVCache', k: kEl ? kEl.value : 'f16', v: vEl ? vEl.value : 'f16' });
+                }
+
+                function onPermissionChange(selectEl) {
+                    vscode.postMessage({ type: 'setPermissionLevel', value: selectEl.value });
+                }
+
+                function toggleWorkflow() {
+                    vscode.postMessage({ type: 'toggleWorkflow' });
+                }
+
+                function openSettingsPanel() {
+                    vscode.postMessage({ type: 'openSettings' });
+                }
+
+                function restoreCheckpoint(cpId) {
+                    vscode.postMessage({ type: 'restoreCheckpoint', checkpointId: cpId });
+                }
+
+                function compactSession() {
+                    vscode.postMessage({ type: 'compactSession' });
+                }
+
+                function insertPill(pill) {
+                    const input = document.getElementById('promptInput');
+                    if (!input) return;
+                    const cur = input.value;
+                    input.value = (cur && !cur.endsWith(' ')) ? (cur + ' ' + pill) : (cur + pill);
+                    input.focus();
+                }
+
+                function reviewDiff(backupId, filePath) {
+                    vscode.postMessage({ type: 'reviewEditDiff', backupId: backupId, filePath: filePath || '' });
+                }
+
+                function onRepeatChange(selectEl) {
+                    vscode.postMessage({ type: 'setRepeatDetection', value: selectEl.value });
+                }
+
+                function toggleDynParams() {
+                    vscode.postMessage({ type: 'toggleDynamicParams' });
+                }
+
+                function runAutoDetect() {
+                    vscode.postMessage({ type: 'autoDetectHardware' });
+                }
+
+                function toggleAirGap() {
+                    vscode.postMessage({ type: 'toggleOfflineMode' });
                 }
 
                 function onCtxChange(selectEl) {
@@ -1884,6 +2355,8 @@ class SerenityChatProvider implements vscode.WebviewViewProvider {
                     }
                 }
 
+                let activeTurnState = null;
+
                 vscode.postMessage({ type: 'fetchConfig' });
                 setInterval(() => { vscode.postMessage({ type: 'fetchConfig' }); }, 8000);
 
@@ -1904,10 +2377,16 @@ class SerenityChatProvider implements vscode.WebviewViewProvider {
                         const modelSelect = document.getElementById('activeModelSelect');
                         const reasoningSelect = document.getElementById('reasoningSelect');
                         const limitTierSelect = document.getElementById('limitTierSelect');
-                        const kvSelect = document.getElementById('kvSelect');
+                        const kvSelectK = document.getElementById('kvSelectK');
+                        const kvSelectV = document.getElementById('kvSelectV');
                         const ctxSelect = document.getElementById('ctxSelect');
                         const gpuInput = document.getElementById('gpuLayersInput');
                         const autoContBtn = document.getElementById('autoContBtn');
+                        const permSelect = document.getElementById('permissionSelect');
+                        const workflowBtn = document.getElementById('workflowBtn');
+                        const repeatSelect = document.getElementById('repeatSelect');
+                        const dynParamBtn = document.getElementById('dynParamBtn');
+                        const airGapBtn = document.getElementById('airGapBtn');
 
                         if (badge) {
                             badge.className = 'status-badge status-online';
@@ -1941,8 +2420,11 @@ class SerenityChatProvider implements vscode.WebviewViewProvider {
                             if (limitTierSelect && globalConfig.limit_tier) {
                                 limitTierSelect.value = globalConfig.limit_tier;
                             }
-                            if (kvSelect && globalConfig.cache_type_k) {
-                                kvSelect.value = globalConfig.cache_type_k;
+                            if (kvSelectK && globalConfig.cache_type_k) {
+                                kvSelectK.value = globalConfig.cache_type_k;
+                            }
+                            if (kvSelectV && globalConfig.cache_type_v) {
+                                kvSelectV.value = globalConfig.cache_type_v;
                             }
                             if (ctxSelect && globalConfig.context_window) {
                                 ctxSelect.value = String(globalConfig.context_window);
@@ -1951,16 +2433,134 @@ class SerenityChatProvider implements vscode.WebviewViewProvider {
                                 gpuInput.value = (globalConfig.gpu_layers === null || globalConfig.gpu_layers === -1 || globalConfig.gpu_layers === undefined) ? 'Auto' : String(globalConfig.gpu_layers);
                             }
                             if (autoContBtn) {
-                                if (globalConfig.auto_continue) {
-                                    autoContBtn.className = 'tool-btn autonomy active';
-                                } else {
-                                    autoContBtn.className = 'tool-btn';
-                                }
+                                autoContBtn.className = globalConfig.auto_continue ? 'tool-btn autonomy active' : 'tool-btn';
+                            }
+                            if (permSelect && globalConfig.permission_level) {
+                                permSelect.value = String(globalConfig.permission_level);
+                            }
+                            if (workflowBtn) {
+                                workflowBtn.className = globalConfig.workflow_enabled ? 'tool-btn active' : 'tool-btn';
+                            }
+                            if (repeatSelect && globalConfig.repeat_detection) {
+                                repeatSelect.value = globalConfig.repeat_detection;
+                            }
+                            if (dynParamBtn) {
+                                dynParamBtn.className = (globalConfig.dynamic_params ?? true) ? 'tool-btn active' : 'tool-btn';
+                            }
+                            if (airGapBtn) {
+                                airGapBtn.className = globalConfig.offline_mode ? 'tool-btn autonomy active' : 'tool-btn';
+                                airGapBtn.textContent = globalConfig.offline_mode ? '🛡️ Air-Gap ON' : '🛡️ Air-Gap';
                             }
                         }
                         return;
                     } else if (message.type === 'memoriesLoaded') {
                         renderMemories(message.memories || []);
+                        return;
+                    } else if (message.type === 'streamStart') {
+                        const sid = escapeHtml(message.streamId);
+                        activeTurnState = {
+                            id: message.streamId,
+                            startMs: Date.now(),
+                            thoughtChars: 0,
+                            contentText: '',
+                            thoughtText: ''
+                        };
+                        out.innerHTML += '<div id="turn_' + sid + '" class="msg agent">' +
+                            '<strong>SerenityDev:</strong> ' +
+                            '<details id="thought_box_' + sid + '" class="thought-box" style="display:none;" open>' +
+                                '<summary id="thought_sum_' + sid + '">💭 Internal Reasoning (0.0s • 0 tok/s)</summary>' +
+                                '<pre id="thought_pre_' + sid + '"></pre>' +
+                            '</details>' +
+                            '<div id="content_box_' + sid + '" style="white-space: pre-wrap;"></div>' +
+                            '<div id="proof_box_' + sid + '"></div>' +
+                            '<div id="routing_box_' + sid + '"></div>' +
+                        '</div>';
+                        out.scrollTop = out.scrollHeight;
+                        return;
+                    } else if (message.type === 'streamThought' && activeTurnState && activeTurnState.id === message.streamId) {
+                        const sid = escapeHtml(message.streamId);
+                        activeTurnState.thoughtText += message.content;
+                        activeTurnState.thoughtChars += String(message.content).length;
+                        const box = document.getElementById('thought_box_' + sid);
+                        const pre = document.getElementById('thought_pre_' + sid);
+                        const sum = document.getElementById('thought_sum_' + sid);
+                        if (box) { box.style.display = 'block'; }
+                        if (pre) { pre.textContent = activeTurnState.thoughtText; }
+                        if (sum) {
+                            const sec = Math.max(0.1, (Date.now() - activeTurnState.startMs) / 1000);
+                            const tokRate = Math.round((activeTurnState.thoughtChars / 4) / sec);
+                            sum.textContent = '💭 Internal Reasoning (' + sec.toFixed(1) + 's • ' + tokRate + ' tok/s)';
+                        }
+                        out.scrollTop = out.scrollHeight;
+                        return;
+                    } else if (message.type === 'streamContent' && activeTurnState && activeTurnState.id === message.streamId) {
+                        const sid = escapeHtml(message.streamId);
+                        const thoughtBox = document.getElementById('thought_box_' + sid);
+                        if (thoughtBox && thoughtBox.open) { thoughtBox.open = false; }
+                        activeTurnState.contentText += message.content;
+                        const cBox = document.getElementById('content_box_' + sid);
+                        if (cBox) { cBox.textContent = activeTurnState.contentText; }
+                        out.scrollTop = out.scrollHeight;
+                        return;
+                    } else if (message.type === 'streamProgress') {
+                        const statusBox = document.getElementById('statusBox');
+                        if (statusBox) {
+                            statusBox.innerHTML += '<div>' + escapeHtml(String(message.text)) + '</div>';
+                        }
+                        out.scrollTop = out.scrollHeight;
+                        return;
+                    } else if (message.type === 'injectAndSend' && message.value) {
+                        submitQuery(String(message.value));
+                        return;
+                    } else if (message.type === 'tokenBudget') {
+                        const used = Number(message.promptTokens || 0);
+                        const cap = Math.max(1, Number(message.contextWindow || 16384));
+                        const pct = Math.min(100, Math.round((used / cap) * 100));
+                        const txt = document.getElementById('tokenBudgetText');
+                        const bar = document.getElementById('tokenBudgetBar');
+                        if (txt) { txt.textContent = used + ' / ' + cap + ' tok (' + pct + '%)'; }
+                        if (bar) {
+                            bar.style.width = pct + '%';
+                            bar.style.background = pct >= 85 ? '#ef4444' : (pct >= 65 ? '#eab308' : '#3b82f6');
+                        }
+                        return;
+                    } else if (message.type === 'checkpointCreated' && activeTurnState && message.checkpoint) {
+                        const sid = escapeHtml(activeTurnState.id);
+                        const rBox = document.getElementById('proof_box_' + sid);
+                        if (rBox) {
+                            const cpId = escapeHtml(String(message.checkpoint.id || ''));
+                            rBox.innerHTML += '<div style="font-size:10px; opacity:0.85; margin:2px 0;">📌 Checkpoint <code>' + cpId + '</code> <button class="tool-btn" style="padding:1px 6px;" onclick="restoreCheckpoint(&quot;' + cpId + '&quot;)">⏪ Rollback Turn</button></div>';
+                        }
+                        return;
+                    } else if (message.type === 'streamProof' && activeTurnState && activeTurnState.id === message.streamId) {
+                        const sid = escapeHtml(activeTurnState.id);
+                        const pBox = document.getElementById('proof_box_' + sid);
+                        if (pBox && message.proof) {
+                            const rawBadge = String(message.proof) + (message.backupId ? ' (backup:' + String(message.backupId) + ')' : '');
+                            pBox.innerHTML += parseProofBadges(rawBadge);
+                            if (message.backupId) {
+                                const safeBId = escapeHtml(String(message.backupId));
+                                const safeFp = escapeHtml(String(message.filePath || ''));
+                                pBox.innerHTML += '<div style="margin:2px 0;"><button class="tool-btn" style="padding:1px 6px;" onclick="reviewDiff(&quot;' + safeBId + '&quot;, &quot;' + safeFp + '&quot;)">⇄ Open Native Diff</button></div>';
+                            }
+                        }
+                        return;
+                    } else if (message.type === 'streamDone' && activeTurnState && activeTurnState.id === message.streamId) {
+                        const sid = escapeHtml(message.streamId);
+                        const thoughtBox = document.getElementById('thought_box_' + sid);
+                        if (thoughtBox && thoughtBox.open) { thoughtBox.open = false; }
+                        const rBox = document.getElementById('routing_box_' + sid);
+                        if (rBox && message.routing) {
+                            let stepList = '';
+                            const steps = Array.isArray(message.routing.steps) ? message.routing.steps : [];
+                            const stepCount = typeof message.routing.step_count === 'number' ? message.routing.step_count : steps.length;
+                            steps.forEach((s) => {
+                                stepList += '<div style="margin-top: 2px;">🛠️ Step ' + escapeHtml(String(s.step)) + ': <code>' + escapeHtml(String(s.tool)) + '</code> ➡️ ' + parseProofBadges(s.details) + '</div>';
+                            });
+                            rBox.innerHTML = '<div class="routing-box">🗺️ Execution Plan Turns: ' + stepCount + '<br/>Worker: ' + escapeHtml(String(message.routing.worker || 'Supervisor')) + stepList + '</div>';
+                        }
+                        activeTurnState = null;
+                        out.scrollTop = out.scrollHeight;
                         return;
                     } else if (message.type === 'updateStatus') {
                         const statusBox = document.getElementById('statusBox');
@@ -1993,10 +2593,13 @@ class SerenityChatProvider implements vscode.WebviewViewProvider {
                             }
                             routingHtml = '<div class="routing-box">🗺️ Execution Plan Turns: ' + stepCount + '<br/>Worker: ' + escapeHtml(String(message.routing.worker || 'Supervisor')) + stepList + '</div>';
                         }
+                        const thoughtHtml = (message.thoughts && String(message.thoughts).trim())
+                            ? '<details class="thought-box"><summary>💭 Internal Reasoning</summary><pre>' + escapeHtml(String(message.thoughts)) + '</pre></details>'
+                            : '';
                         const formattedVal = parseProofBadges(message.value);
                         const isErrorMsg = String(message.value).includes('Model Error') || String(message.value).includes('❌');
                         const retryBtn = isErrorMsg ? '<div style="margin-top: 6px;"><button class="tool-btn" style="font-size: 10px; padding: 2px 8px;" onclick="retryLastQuery()">🔄 Retry</button></div>' : '';
-                        out.innerHTML += '<div class="msg agent"><strong>SerenityDev:</strong> ' + formattedVal + retryBtn + routingHtml + '</div>';
+                        out.innerHTML += '<div class="msg agent"><strong>SerenityDev:</strong> ' + thoughtHtml + formattedVal + retryBtn + routingHtml + '</div>';
                     } else if (message.type === 'addError') {
                         out.innerHTML += '<div class="msg" style="color: #f87171">❌ Error: ' + escapeHtml(String(message.value)) + 
                             ' <button class="tool-btn" style="margin-left: 6px; font-size: 10px; padding: 2px 6px;" onclick="retryLastQuery()">🔄 Retry</button></div>';
@@ -2056,8 +2659,5 @@ Ctrl+Shift+P -> "Serenity: Show Control Menu"
 }
 
 export function deactivate() {
-    if (serverProcess) {
-        serverProcess.kill();
-        serverProcess = undefined;
-    }
+    stopServerProcess();
 }

@@ -217,7 +217,7 @@ class TestMCPLogic(unittest.TestCase):
             "id": 10,
             "method": "invalid/method"
         })
-        self.assertEqual(res.status_code, 404)
+        self.assertEqual(res.status_code, 200)
         data = res.json()
         self.assertEqual(data["error"]["code"], -32601)
 
@@ -355,7 +355,7 @@ class TestMCPLogic(unittest.TestCase):
             "method": "resources/read",
             "params": {"uri": "workspace://unknown_res"}
         })
-        self.assertEqual(res_invalid.status_code, 404)
+        self.assertEqual(res_invalid.status_code, 200)
         self.assertEqual(res_invalid.json()["error"]["code"], -32602)
 
     def test_mcp_server_discover(self):
@@ -389,14 +389,14 @@ class TestMCPLogic(unittest.TestCase):
         data = res.json()
         self.assertEqual(data["result"]["prompts"], MCP_PROMPTS_DEFINITIONS)
 
-        # 2. prompts/get for nonexistent prompt -> 404 with -32602
+        # 2. prompts/get for nonexistent prompt -> 200 with -32602
         res_get = self.client.post("/mcp", json={
             "jsonrpc": "2.0",
             "id": 402,
             "method": "prompts/get",
             "params": {"name": "non_existent_prompt"}
         })
-        self.assertEqual(res_get.status_code, 404)
+        self.assertEqual(res_get.status_code, 200)
         self.assertEqual(res_get.json()["error"]["code"], -32602)
 
     def test_mcp_notifications_roots_list_changed(self):

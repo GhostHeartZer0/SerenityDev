@@ -41,6 +41,9 @@ cert.key
 
 # Build Artifacts
 *.vsix
+VSCodium-*/
+extensions/serenity-dev/
+resources/
 
 # Local Config & IDE
 .idea/

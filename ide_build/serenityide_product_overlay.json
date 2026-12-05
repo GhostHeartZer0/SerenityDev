@@ -1,0 +1,110 @@
+{
+  "vscodium_version": "1.143.17232",
+  "commit": "c072cf642cbbadabefa22f39c58cc902a8b7427f",
+  "strip_keys": [
+    "defaultChatAgent",
+    "chatParticipantRegistry",
+    "aiConfig",
+    "tasConfig",
+    "chatWelcomeView"
+  ],
+  "strip_proposal_prefixes": [
+    "GitHub.copilot",
+    "ms-toolsai.vscode-ai",
+    "Microsoft.foundry",
+    "FoundryLocal.",
+    "ms-windows-ai-studio."
+  ],
+  "product_overlay": {
+    "nameShort": "SerenityIDE",
+    "nameLong": "SerenityIDE",
+    "applicationName": "serenityide",
+    "dataFolderName": ".serenityide-data",
+    "sharedDataFolderName": ".serenityide-shared",
+    "win32DirName": "SerenityIDE",
+    "win32NameVersion": "SerenityIDE",
+    "win32AppUserModelId": "SerenityIDE.SerenityIDE",
+    "win32MutexName": "serenityide",
+    "win32ShellNameShort": "SerenityIDE",
+    "urlProtocol": "serenityide",
+    "darwinBundleIdentifier": "com.serenityide",
+    "linuxIconName": "serenityide",
+    "telemetryLevel": "off",
+    "enableTelemetry": false,
+    "extensionsGallery": {
+      "serviceUrl": "https://open-vsx.org/vscode/gallery",
+      "itemUrl": "https://open-vsx.org/vscode/item",
+      "latestUrlTemplate": "https://open-vsx.org/vscode/gallery/{publisher}/{name}/latest",
+      "controlUrl": "https://raw.githubusercontent.com/EclipseFdn/publish-extensions/refs/heads/master/extension-control/extensions.json"
+    },
+    "configurationDefaults": {
+      "workbench.colorTheme": "Serenity Apex",
+      "telemetry.telemetryLevel": "off",
+      "telemetry.enableCrashReporter": false,
+      "update.mode": "none"
+    },
+    "starterPackExtensions": [
+      "detachhead.basedpyright",
+      "charliermarsh.ruff",
+      "llvm-vs-code-extensions.vscode-clangd",
+      "jeanp413.open-remote-ssh",
+      "rust-lang.rust-analyzer"
+    ],
+    "onboardingThemes": [
+      {
+        "id": "serenity-apex",
+        "label": "Serenity Apex",
+        "themeId": "Serenity Apex",
+        "type": "dark"
+      },
+      {
+        "id": "serenity-obsidian-dark",
+        "label": "Serenity Obsidian Dark",
+        "themeId": "Serenity Obsidian Dark",
+        "type": "dark"
+      },
+      {
+        "id": "serenity-crystal-cavern",
+        "label": "Serenity Crystal Cavern",
+        "themeId": "Serenity Crystal Cavern",
+        "type": "dark"
+      },
+      {
+        "id": "serenity-matrix",
+        "label": "Serenity Matrix",
+        "themeId": "Serenity Matrix",
+        "type": "dark"
+      },
+      {
+        "id": "serenity-cecilia",
+        "label": "Serenity Cecilia",
+        "themeId": "Serenity Cecilia",
+        "type": "dark"
+      },
+      {
+        "id": "serenity-goth",
+        "label": "Serenity Goth",
+        "themeId": "Serenity Goth",
+        "type": "dark"
+      },
+      {
+        "id": "serenity-natural",
+        "label": "Serenity Natural",
+        "themeId": "Serenity Natural",
+        "type": "dark"
+      },
+      {
+        "id": "serenity-persona",
+        "label": "Serenity Persona",
+        "themeId": "Serenity Persona",
+        "type": "dark"
+      },
+      {
+        "id": "serenity-yellow-blacket",
+        "label": "Serenity Yellow Blacket",
+        "themeId": "Serenity Yellow Blacket",
+        "type": "dark"
+      }
+    ]
+  }
+}

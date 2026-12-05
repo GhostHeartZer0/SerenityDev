@@ -1,13 +1,14 @@
-# SerenityDev Local Agent Interface
+# SerenityIDE / SerenityDev (v1.8.1)
 
-Local multi-agent orchestration backend and VS Code extension for running private, self-hosted LLM coding agents over local GGUFs via `llama-server` and `llama.cpp`.
+Local-LLM-first standalone AI IDE (bootstrapped on **VSCodium / Code - OSS**) and modularized **SerenityCore** (`serenity_core/`) orchestration backend for running private, self-hosted coding agents over local GGUFs via dual-slot `llama-server`.
 
 ## Purpose
 
-- **100% Local & Private**: Zero telemetry, offline execution on consumer GPUs/CPUs.
-- **Hierarchical Multi-Agent Routing**: Specialized Supervisor, Orchestrator, and Worker model roles.
-- **Dynamic VRAM Lifecycle**: Per-role model hot-swapping, KV cache quantization, layer offloading, and auto-unloading.
-- **Agent Memory & Tools**: Native Model Context Protocol (MCP) server, file/shell tools, and persistent long-term memory.
+- **100% Local & Private**: Zero telemetry, Copilot-free `product.json`, Open VSX gallery, and socket-level **Air-Gap / Offline Mode** (`network_guard`).
+- **Dual-Slot Out-of-Process Inference**: Primary (`:8080`) + FIM/Embeddings (`:8081`) `llama-server` slots with NVML VRAM arbitration (`arbitrate_fim_vram`), KV cache quantization (`f16`, `q8_0`, `q4_0`, `turbo*_tcq`), and 3-step fault-classifier auto-recovery.
+- **Permission Levels & 5-Stage Workflow**: `Read-Only`, `Edit`, `Ask-Command` (interactive modal approval), and `Full-Auto`, plus optional 5-stage workflow (`Analyze & Plan -> Review & Refine -> Delegate & Execute -> Verify & Modify -> Confirm Tests Pass & Document`) and `MiniBoss` routing.
+- **Native IDE Workbench**: `Ctrl+K` inline edit + native `DiffEditor` CodeLens, Git turn checkpoints (`Rollback Turn`), live LSP diagnostics + post-edit verification gate, terminal `"Fix with Serenity"`, `@` context pills, `SemanticVault` + `TurboVecIndex`, Git AI actions, and sandboxed Dynamic Tool Authoring.
+- **Context Ring-Buffer**: Deterministic Tier 0–2 working memory (`PinnedFrame`, `ContextRingBuffer`, `TieredScratchpad`) with `--cache-reuse 256` and oscillation circuit-breaking.
 
 ---
 
@@ -17,15 +18,18 @@ Local multi-agent orchestration backend and VS Code extension for running privat
 - **OS**: Windows 10/11 (64-bit), Linux, or macOS.
 - **Python**: Python 3.10 – 3.14 (64-bit).
 - **Inference Backend**: `llama-server` binary in system `PATH` (recommended) or `llama-cpp-python` with CUDA/Metal/CPU support.
-- **Hardware**: 4-core CPU, 8GB RAM minimum; NVIDIA GPU with CUDA 12.x+ (6GB+ VRAM) recommended for GPU layer offloading and multi-tier routing.
-- **Build Tools (Optional)**: Microsoft Visual C++ Build Tools (MSVC 2019/2022) or GCC/Clang if building native backends from source.
-- **Node.js (Development)**: Node.js 18+ and npm (for compiling VS Code extension).
+- **Hardware**: 4-core CPU, 8GB RAM minimum; NVIDIA GPU with CUDA 12.x+ (6GB+ VRAM) recommended.
+- **Node.js (Development)**: Node.js 18+ and npm (for compiling the native workbench extension).
 - **Local Models**: At least one local GGUF model file.
 
-### 2. Install Dependencies
+### 2. Install Dependencies & Bootstrap SerenityIDE
 ```bash
 pip install -r requirements.txt
+npm install
+python ide_build/build_serenityide.py
 ```
+- Pass `--install-starter-pack` to install curated Open VSX extensions (`basedpyright`, `ruff`, `clangd`, `open-remote-ssh`, `rust-analyzer`).
+- Launch the standalone IDE on Windows via `VSCodium-win32-x64-1.143.17232\SerenityIDE.cmd` (or CLI `bin\serenityide.cmd`), which starts the Electron main-process sidecar (`:8002`) automatically.
 
 ### 3. Configure Model Storage
 Store GGUF files in a `./models` directory inside workspace root, or configure a custom path:
@@ -54,6 +58,14 @@ npm run compile
 1. Click the **SerenityDev Agent** icon in the VS Code Activity Bar.
 2. Select target model from the header dropdown.
 3. Chat, monitor agent reasoning steps, view real-time tool calls, or click `[🔄 Retry]` on failure.
+
+### 2. VS Code Copilot Chat Participant
+- `@serenity <prompt>`: Single-turn request handled by active model / supervisor.
+- `@serenity /agent <task>`: Autonomous multi-turn agent execution with MCP tool calling.
+- `@serenity /clear`: Purge ephemeral session conversation memory.
+
+### 3. Status Bar & Server Control Panel
+Click `Serenity: [Status]` in the status bar or run `Serenity: Open Server Status Control Panel` to view memory usage, toggle server state, or configure parameters.
 
 ### 2. VS Code Copilot Chat Participant
 - `@serenity <prompt>`: Single-turn request handled by active model / supervisor.
