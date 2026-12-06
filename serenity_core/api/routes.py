@@ -40,6 +40,7 @@ from serenity_core.inference.manager import (
     _llama_watchdog_loop,
     add_custom_model_dir,
     check_and_register_models,
+    clear_compat_profiles,
     generate_completion,
     generate_completion_stream,
     generate_fim_completion,
@@ -62,6 +63,7 @@ from serenity_core.orchestrator.engine import (
     QueryRequest,
     StreamingThoughtFilter,
     fit_fim_context,
+    list_available_skills,
     run_orchestration,
 )
 from serenity_core.orchestrator.queue import (
@@ -83,6 +85,9 @@ from serenity_core.security.vault import LOCAL_API_KEY, SessionRotationManager, 
 
 log_message = state.log_message
 LongTermMemoryManager = state.LongTermMemoryManager
+
+CONTENT_EVENT_TYPES = ("content", "response_delta")
+THOUGHT_EVENT_TYPES = ("thought", "thought_delta")
 
 
 async def autonomous_downtime_session_rotation_loop() -> None:
@@ -118,7 +123,7 @@ async def lifespan(app: FastAPI):
             await watchdog_task
         except asyncio.CancelledError:
             pass
-        unload_llama_server()
+        unload_all_models()
 
 
 app = FastAPI(title="Serenity Orchestrator Core", lifespan=lifespan)
@@ -135,8 +140,10 @@ app.add_middleware(
         "Accept",
         "X-API-Key",
         "Bearer",
-        "X-PQC-Signature",
+        "X-PQC-Sig-V2",
+        "X-PQC-Key-ID",
         "X-PQC-Timestamp",
+        "X-PQC-Nonce",
     ],
 )
 app.add_middleware(PQCEnforcementMiddleware, secret_key=LOCAL_API_KEY)
@@ -337,7 +344,7 @@ async def openai_chat_completions(req: OpenAIChatCompletionRequest, http_request
                             if not isinstance(event, dict):
                                 continue
                             etype = event.get("type")
-                            if etype == "content" and event.get("content"):
+                            if etype in CONTENT_EVENT_TYPES and event.get("content"):
                                 payload = {
                                     "id": req_id,
                                     "object": "chat.completion.chunk",
@@ -395,6 +402,7 @@ async def openai_chat_completions(req: OpenAIChatCompletionRequest, http_request
                         stop=stop_tokens,
                         min_p=req.min_p if req.min_p is not None else 0.05,
                         repeat_penalty=req.repeat_penalty if req.repeat_penalty is not None else 1.05,
+                        top_p=req.top_p,
                     ):
                         if await http_request.is_disconnected():
                             log_message("[OpenAI Stream] Client disconnected.")
@@ -475,7 +483,7 @@ async def openai_chat_completions(req: OpenAIChatCompletionRequest, http_request
                 async for event in run_orchestration(query_req, http_request):
                     if not isinstance(event, dict):
                         continue
-                    if event.get("type") == "content":
+                    if event.get("type") in CONTENT_EVENT_TYPES:
                         answer_parts.append(event.get("content", ""))
                     elif event.get("type") == "tool_call":
                         tool_calls_out.append(
@@ -577,7 +585,7 @@ async def openai_responses_endpoint(http_request: Request):
 
                 async with global_workspace_queue.acquire(bucket, req_id, prompt_text[:120]):
                     async for event in run_orchestration(query_req, http_request):
-                        if isinstance(event, dict) and event.get("type") == "content":
+                        if isinstance(event, dict) and event.get("type") in CONTENT_EVENT_TYPES:
                             text_content = event.get("content", "")
                             delta_event = {"type": "response.text.delta", "response_id": req_id, "delta": text_content}
                             yield f"data: {json.dumps(delta_event)}\n\n"
@@ -606,7 +614,7 @@ async def openai_responses_endpoint(http_request: Request):
     try:
         async with global_workspace_queue.acquire(bucket, req_id, prompt_text[:120]):
             async for event in run_orchestration(query_req, http_request):
-                if isinstance(event, dict) and event.get("type") == "content":
+                if isinstance(event, dict) and event.get("type") in CONTENT_EVENT_TYPES:
                     answer_parts.append(event.get("content", ""))
     except Exception as e:
         log_message(f"[Responses API Error] {e}")
@@ -658,7 +666,7 @@ async def openai_text_completions(http_request: Request):
             try:
                 async with global_workspace_queue.acquire(bucket, req_id, str(prompt_text)[:120]):
                     async for event in run_orchestration(query_req, http_request):
-                        if isinstance(event, dict) and event.get("type") == "content":
+                        if isinstance(event, dict) and event.get("type") in CONTENT_EVENT_TYPES:
                             chunk = {
                                 "id": req_id,
                                 "object": "text_completion",
@@ -684,7 +692,7 @@ async def openai_text_completions(http_request: Request):
     try:
         async with global_workspace_queue.acquire(bucket, req_id, str(prompt_text)[:120]):
             async for event in run_orchestration(query_req, http_request):
-                if isinstance(event, dict) and event.get("type") == "content":
+                if isinstance(event, dict) and event.get("type") in CONTENT_EVENT_TYPES:
                     answer_parts.append(event.get("content", ""))
     except Exception as e:
         log_message(f"[Text Completion Error] {e}")
@@ -715,6 +723,33 @@ async def delete_session(session_id: str):
         del sessions_history[session_id]
         return {"status": "success", "message": f"Session {session_id} deleted."}
     return {"status": "success", "message": f"Session {session_id} already empty."}
+
+
+class SessionAnswerRequest(BaseModel):
+    question_id: str
+    answer: str = ""
+
+
+@app.post("/api/session/{session_id}/cancel")
+async def cancel_session_stream(session_id: str):
+    ev = state.active_session_cancellations.get(session_id)
+    if ev is not None:
+        ev.set()
+        log_message(f"[Session] Cancelled active stream for session '{session_id}'.")
+        return {"status": "cancelled", "session_id": session_id, "active": True}
+    return {"status": "idle", "session_id": session_id, "active": False}
+
+
+@app.post("/api/session/{session_id}/answer")
+async def answer_session_question(session_id: str, req: SessionAnswerRequest):
+    entry = state.pending_session_questions.get(req.question_id)
+    if not entry:
+        raise HTTPException(status_code=404, detail=f"Question '{req.question_id}' not found or expired.")
+    entry["answer"] = req.answer
+    ev = entry.get("event")
+    if isinstance(ev, asyncio.Event):
+        ev.set()
+    return {"status": "answered", "session_id": session_id, "question_id": req.question_id}
 
 
 @app.post("/ask_stream")
@@ -748,9 +783,9 @@ async def ask_serenity(request: QueryRequest, http_request: Request):
 
     async with global_workspace_queue.acquire(bucket, prompt_id, (request.prompt or "")[:120]):
         async for event in run_orchestration(request, http_request):
-            if event.get("type") == "content":
+            if event.get("type") in CONTENT_EVENT_TYPES:
                 answer_parts.append(event.get("content", ""))
-            elif event.get("type") == "thought":
+            elif event.get("type") in THOUGHT_EVENT_TYPES:
                 thought_parts.append(event.get("content", ""))
             elif event.get("type") == "done":
                 routing_info = event.get("routing", {})
@@ -882,6 +917,16 @@ class ConfigUpdate(BaseModel):
     dual_slot_enabled: Optional[bool] = None
     offline_mode: Optional[bool] = None
     dynamic_params: Optional[bool] = None
+    persist_settings: Optional[bool] = None
+    inject_agents_md: Optional[bool] = None
+    temperature: Optional[float] = None
+    top_p: Optional[float] = None
+    top_k: Optional[int] = None
+    min_p: Optional[float] = None
+    repeat_penalty: Optional[float] = None
+    max_tokens: Optional[int] = None
+    override_tensors: Optional[List[str]] = None
+    model_profiles: Optional[Dict[str, Dict[str, Any]]] = None
     custom_models_dir: Optional[str] = None
     custom_models_dirs: Optional[List[str]] = None
     roles: Optional[Dict[str, str]] = None
@@ -896,9 +941,12 @@ class ConfigUpdate(BaseModel):
     fim_model: Optional[str] = None
 
 
-@app.get("/api/config")
-async def get_config():
-    installed = get_installed_models()
+def _build_config_payload(installed: List[str]) -> Dict[str, Any]:
+    proc = state.get_attr("llama_server_process", state.llama_server_process)
+    primary_loaded = proc is not None and proc.poll() is None
+    fim_proc = state.get_attr("fim_llama_server_process", state.fim_llama_server_process)
+    fim_loaded = fim_proc is not None and fim_proc.poll() is None
+    loaded_model = state.get_attr("active_llama_server_model_name", state.active_llama_server_model_name) if primary_loaded else None
     return {
         "current_model": state.CURRENT_MODEL,
         "supervisor_model": state.SUPERVISOR_MODEL,
@@ -925,6 +973,21 @@ async def get_config():
         "dual_slot_enabled": bool(state.get_attr("dual_slot_enabled", state.dual_slot_enabled)),
         "offline_mode": bool(state.get_attr("offline_mode", state.offline_mode) or is_offline_mode()),
         "dynamic_params": bool(state.get_attr("dynamic_params_enabled", state.dynamic_params_enabled)),
+        "persist_settings": bool(state.get_attr("persist_settings", state.persist_settings)),
+        "inject_agents_md": bool(state.get_attr("inject_agents_md", state.inject_agents_md)),
+        "temperature": float(state.get_attr("temperature", state.temperature)),
+        "top_p": float(state.get_attr("top_p", state.top_p)),
+        "top_k": int(state.get_attr("top_k", state.top_k)),
+        "min_p": float(state.get_attr("min_p", state.min_p)),
+        "repeat_penalty": float(state.get_attr("repeat_penalty", state.repeat_penalty)),
+        "max_tokens": int(state.get_attr("max_tokens", state.max_tokens)),
+        "override_tensors": list(state.get_attr("override_tensors", state.override_tensors) or []),
+        "model_profiles": dict(state.get_attr("model_profiles", state.model_profiles) or {}),
+        "server_paused": bool(state.get_attr("server_paused", state.server_paused)),
+        "primary_loaded": primary_loaded,
+        "fim_loaded": fim_loaded,
+        "loaded_model": loaded_model,
+        "lock_active": state.inference_lock.locked(),
         "roles": {
             "supervisor_low": state.SUPERVISOR_LOW_MODEL,
             "supervisor_high": state.SUPERVISOR_HIGH_MODEL,
@@ -944,8 +1007,41 @@ async def get_config():
     }
 
 
+@app.get("/api/config")
+async def get_config():
+    if state.model_registry_initialized:
+        installed = list(state.active_models_list)
+    else:
+        loop = asyncio.get_event_loop()
+        installed = await loop.run_in_executor(None, get_installed_models)
+        state.set_attr("active_models_list", installed)
+        state.set_attr("model_registry_initialized", True)
+    return _build_config_payload(installed)
+
+
 @app.post("/api/config")
 async def update_config(config: ConfigUpdate, background_tasks: BackgroundTasks):
+    persist_toggled = config.persist_settings is not None
+    if config.persist_settings is not None:
+        state.set_attr("persist_settings", bool(config.persist_settings))
+    if config.inject_agents_md is not None:
+        state.set_attr("inject_agents_md", bool(config.inject_agents_md))
+    if config.temperature is not None:
+        state.set_attr("temperature", max(0.0, min(2.0, float(config.temperature))))
+    if config.top_p is not None:
+        state.set_attr("top_p", max(0.0, min(1.0, float(config.top_p))))
+    if config.top_k is not None:
+        state.set_attr("top_k", max(0, int(config.top_k)))
+    if config.min_p is not None:
+        state.set_attr("min_p", max(0.0, min(1.0, float(config.min_p))))
+    if config.repeat_penalty is not None:
+        state.set_attr("repeat_penalty", max(0.5, min(2.5, float(config.repeat_penalty))))
+    if config.max_tokens is not None:
+        state.set_attr("max_tokens", max(64, int(config.max_tokens)))
+    if config.override_tensors is not None:
+        state.set_attr("override_tensors", [str(x).strip() for x in config.override_tensors if str(x).strip()])
+    if config.model_profiles is not None:
+        state.set_attr("model_profiles", {str(k): dict(v) for k, v in config.model_profiles.items() if isinstance(v, dict)})
     if config.custom_models_dir is not None:
         if add_custom_model_dir(config.custom_models_dir):
             log_message(f"[Config] Added custom model folder: {config.custom_models_dir}")
@@ -976,10 +1072,17 @@ async def update_config(config: ConfigUpdate, background_tasks: BackgroundTasks)
             state.set_attr("repeat_detection", rd)
             log_message(f"[Config] Repeat detection mode set to: {state.repeat_detection}")
     if config.permission_level is not None or config.autonomy_level is not None:
-        perm_id, lvl = state.sync_permission_autonomy(perm=config.permission_level, autonomy=config.autonomy_level)
+        perm_arg = config.permission_level
+        auto_arg = config.autonomy_level
+        if perm_arg is not None and auto_arg is None:
+            perm_id, lvl = state.sync_permission_autonomy(perm=perm_arg)
+        elif auto_arg is not None and perm_arg is None:
+            perm_id, lvl = state.sync_permission_autonomy(autonomy=auto_arg)
+        else:
+            perm_id, lvl = state.sync_permission_autonomy(perm=perm_arg, autonomy=auto_arg)
         state.set_attr("permission_level", perm_id)
         state.set_attr("autonomy_level", lvl)
-        log_message(f"[Config] Permission level set to: {perm_id} (legacy L{lvl})")
+        log_message(f"[Config] Permission level set to: {perm_id} (Autonomy L{lvl})")
     if config.workflow_enabled is not None:
         state.set_attr("workflow_enabled", bool(config.workflow_enabled))
     if config.approved_command_patterns is not None:
@@ -1055,6 +1158,66 @@ async def update_config(config: ConfigUpdate, background_tasks: BackgroundTasks)
     if config.fim_model is not None:
         state.set_attr("FIM_MODEL", config.fim_model)
 
+    profiles = dict(state.get_attr("model_profiles", state.model_profiles) or {})
+    prev_model = state.CURRENT_MODEL
+    if config.current_model is not None:
+        resolved = await resolve_model(config.current_model)
+        if bool(state.get_attr("persist_settings", state.persist_settings)) and prev_model and prev_model != resolved:
+            profiles[prev_model] = {
+                "context_window": state.CONTEXT_WINDOW,
+                "gpu_layers": state.gpu_layers_override,
+                "cache_type_k": state.cache_type_k,
+                "cache_type_v": state.cache_type_v,
+                "temperature": state.temperature,
+                "top_p": state.top_p,
+                "top_k": state.top_k,
+                "min_p": state.min_p,
+                "repeat_penalty": state.repeat_penalty,
+                "max_tokens": state.max_tokens,
+            }
+        state.set_attr("CURRENT_MODEL", resolved)
+        state.set_attr("SUPERVISOR_MODEL", resolved)
+        if bool(state.get_attr("persist_settings", state.persist_settings)) and resolved in profiles and prev_model != resolved:
+            prof = profiles[resolved]
+            if config.context_window is None and prof.get("context_window"):
+                state.set_attr("CONTEXT_WINDOW", int(prof["context_window"]))
+            if config.gpu_layers is None and "gpu_layers" in prof:
+                state.set_attr("gpu_layers_override", prof["gpu_layers"])
+            if config.cache_type_k is None and prof.get("cache_type_k"):
+                state.set_attr("cache_type_k", str(prof["cache_type_k"]))
+            if config.cache_type_v is None and prof.get("cache_type_v"):
+                state.set_attr("cache_type_v", str(prof["cache_type_v"]))
+            if config.temperature is None and prof.get("temperature") is not None:
+                state.set_attr("temperature", float(prof["temperature"]))
+            if config.top_p is None and prof.get("top_p") is not None:
+                state.set_attr("top_p", float(prof["top_p"]))
+            if config.top_k is None and prof.get("top_k") is not None:
+                state.set_attr("top_k", int(prof["top_k"]))
+            if config.min_p is None and prof.get("min_p") is not None:
+                state.set_attr("min_p", float(prof["min_p"]))
+            if config.repeat_penalty is None and prof.get("repeat_penalty") is not None:
+                state.set_attr("repeat_penalty", float(prof["repeat_penalty"]))
+            if config.max_tokens is None and prof.get("max_tokens") is not None:
+                state.set_attr("max_tokens", int(prof["max_tokens"]))
+        log_message(f"[Config] Current active model set to: {state.CURRENT_MODEL}")
+    else:
+        resolved = await resolve_model(state.CURRENT_MODEL)
+
+    if bool(state.get_attr("persist_settings", state.persist_settings)) and state.CURRENT_MODEL:
+        profiles[state.CURRENT_MODEL] = {
+            "context_window": state.CONTEXT_WINDOW,
+            "gpu_layers": state.gpu_layers_override,
+            "cache_type_k": state.cache_type_k,
+            "cache_type_v": state.cache_type_v,
+            "temperature": state.temperature,
+            "top_p": state.top_p,
+            "top_k": state.top_k,
+            "min_p": state.min_p,
+            "repeat_penalty": state.repeat_penalty,
+            "max_tokens": state.max_tokens,
+        }
+        state.set_attr("model_profiles", profiles)
+
     needs_reload = (
         config.current_model is not None
         or config.cache_type_k is not None
@@ -1063,11 +1226,6 @@ async def update_config(config: ConfigUpdate, background_tasks: BackgroundTasks)
         or config.gpu_layers is not None
     )
     if needs_reload:
-        resolved = await resolve_model(config.current_model if config.current_model is not None else state.CURRENT_MODEL)
-        if config.current_model is not None:
-            state.set_attr("CURRENT_MODEL", resolved)
-            log_message(f"[Config] Current active model set to: {state.CURRENT_MODEL}")
-
         async def run_preload():
             async with state.inference_lock:
                 log_message(
@@ -1088,41 +1246,11 @@ async def update_config(config: ConfigUpdate, background_tasks: BackgroundTasks)
 
         background_tasks.add_task(run_preload)
 
-    state.save_server_config()
+    state.save_server_config(force=persist_toggled)
 
-    return {
-        "status": "success",
-        "current_model": state.CURRENT_MODEL,
-        "auto_continue": state.auto_continue_enabled,
-        "reasoning_strength": state.reasoning_strength,
-        "limit_tier": state.limit_tier,
-        "repeat_detection": state.repeat_detection,
-        "autonomy_level": state.get_attr("autonomy_level", state.autonomy_level),
-        "permission_level": state.get_attr("permission_level", state.permission_level),
-        "permission_levels": PERMISSION_LEVEL_SPECS,
-        "workflow_enabled": bool(state.get_attr("workflow_enabled", state.workflow_enabled)),
-        "workflow_stages": WORKFLOW_STAGES,
-        "approved_command_patterns": list(state.get_attr("approved_command_patterns", state.approved_command_patterns) or []),
-        "post_edit_verify": bool(state.get_attr("post_edit_verify", state.post_edit_verify)),
-        "post_edit_verify_cmd": state.get_attr("post_edit_verify_cmd", state.post_edit_verify_cmd),
-        "dual_slot_enabled": bool(state.get_attr("dual_slot_enabled", state.dual_slot_enabled)),
-        "offline_mode": bool(state.get_attr("offline_mode", state.offline_mode) or is_offline_mode()),
-        "dynamic_params": bool(state.get_attr("dynamic_params_enabled", state.dynamic_params_enabled)),
-        "roles": {
-            "supervisor_low": state.SUPERVISOR_LOW_MODEL,
-            "supervisor_high": state.SUPERVISOR_HIGH_MODEL,
-            "orchestrator_turbo": state.ORCHESTRATOR_TURBO_MODEL,
-            "w1_reasoning": state.W1_MODEL,
-            "w2_code": state.W2_MODEL,
-            "w3_fast": state.W3_MODEL,
-            "w4_specialized": state.W4_MODEL,
-            "fim": state.FIM_MODEL,
-        },
-        "cache_type_k": state.cache_type_k,
-        "cache_type_v": state.cache_type_v,
-        "context_window": state.CONTEXT_WINDOW,
-        "gpu_layers": state.gpu_layers_override,
-    }
+    payload = _build_config_payload(list(state.active_models_list))
+    payload["status"] = "success"
+    return payload
 
 
 class MemoryStoreRequest(BaseModel):
@@ -1315,7 +1443,16 @@ async def get_status():
         "dual_slot_enabled": bool(state.get_attr("dual_slot_enabled", state.dual_slot_enabled)),
         "offline_mode": bool(state.get_attr("offline_mode", state.offline_mode) or is_offline_mode()),
         "dynamic_params": bool(state.get_attr("dynamic_params_enabled", state.dynamic_params_enabled)),
+        "persist_settings": bool(state.get_attr("persist_settings", state.persist_settings)),
+        "inject_agents_md": bool(state.get_attr("inject_agents_md", state.inject_agents_md)),
+        "temperature": float(state.get_attr("temperature", state.temperature)),
+        "top_p": float(state.get_attr("top_p", state.top_p)),
+        "top_k": int(state.get_attr("top_k", state.top_k)),
+        "min_p": float(state.get_attr("min_p", state.min_p)),
+        "repeat_penalty": float(state.get_attr("repeat_penalty", state.repeat_penalty)),
+        "max_tokens": int(state.get_attr("max_tokens", state.max_tokens)),
         "telemetry": SystemMonitor.get_snapshot(),
+        "inference_telemetry": dict(state.last_inference_telemetry),
         "memory_count": len(LongTermMemoryManager._load_data()),
         "workspace_queues": global_workspace_queue.summary(),
         "circuit_breaker": {
@@ -1521,6 +1658,52 @@ async def reset_circuit_breaker_endpoint():
     return {"status": "ok", "state": global_circuit_breaker.state, "failures": len(global_circuit_breaker.failures)}
 
 
+class LoadModelRequest(BaseModel):
+    model: Optional[str] = None
+
+
+@app.post("/api/control/load")
+async def load_model_endpoint(req: Optional[LoadModelRequest] = None):
+    target = (req.model if req and req.model else None) or state.get_attr("CURRENT_MODEL", state.CURRENT_MODEL)
+    resolved = await resolve_model(target)
+    async with state.inference_lock:
+        if req and req.model:
+            state.set_attr("CURRENT_MODEL", resolved)
+            state.set_attr("SUPERVISOR_MODEL", resolved)
+            state.save_server_config()
+        await start_llama_server(resolved, state.CONTEXT_WINDOW)
+        try:
+            payload = {"model": resolved, "prompt": "", "stream": False, "keep_alive": -1}
+            async with httpx.AsyncClient(timeout=25) as client:
+                await client.post(state.get_attr("LLAMA_SERVER_URL", state.LLAMA_SERVER_URL), json=payload)
+        except Exception:
+            pass
+    log_message(f"[Control] Loaded primary model '{resolved}' into memory.")
+    return {"status": "loaded", "model": resolved, "primary_loaded": True}
+
+
+@app.post("/api/control/clear_compat")
+async def clear_compat_endpoint():
+    cleared = clear_compat_profiles()
+    log_message(f"[Control] Cleared model compatibility fallback cache (cleared={cleared}).")
+    return {"status": "ok", "cleared": cleared}
+
+
+@app.get("/api/skills")
+async def list_skills_endpoint(workspace_dir: Optional[str] = None):
+    from serenity_core.tools.executor import get_primary_workspace_dir
+
+    ws = get_primary_workspace_dir(workspace_dir or "")
+    skills = list_available_skills(ws)
+    return {
+        "skills": [
+            {"name": s["skill_name"], "description": s["description"], "source": s["source"]}
+            for s in skills
+        ],
+        "inject_agents_md": bool(state.get_attr("inject_agents_md", state.inject_agents_md)),
+    }
+
+
 @app.post("/api/register")
 async def trigger_registration(background_tasks: BackgroundTasks):
     background_tasks.add_task(check_and_register_models)
@@ -1553,9 +1736,10 @@ async def trigger_preload(model_name: str, background_tasks: BackgroundTasks):
 @app.post("/api/shutdown")
 async def shutdown_server():
     log_message("[Server] Shutdown initiated via Web UI control panel.")
+    unload_all_models()
 
     async def kill_process():
-        await asyncio.sleep(1)
+        await asyncio.sleep(0.5)
         os._exit(0)
 
     asyncio.create_task(kill_process())
@@ -1779,8 +1963,61 @@ async def execute_dynamic_tool_endpoint(req: DynamicToolExecuteRequest):
     }
 
 
+@app.get("/api/pqc/identity")
+async def get_pqc_identity():
+    """Returns the server's Hybrid IdentityPublicV2 and fp_v2 for client pinning."""
+    from serenity_core.security.vault import get_server_public_identity_info
+
+    return get_server_public_identity_info()
+
+
+@app.post("/api/pqc/register-client")
+async def register_pqc_client(request: Request):
+    """Registers a trusted client's IdentityPublicV2 (loopback + Bearer/API key authenticated)."""
+    import hmac
+    from fastapi import HTTPException
+    from serenity_core.security.middleware import _LOCAL_HOSTS, _extract_bearer_or_api_token
+    from serenity_core.security.vault import (
+        LOCAL_API_KEY,
+        get_expected_mcp_token,
+        raw_env_key,
+        register_trusted_client,
+    )
+
+    client_host = getattr(request.client, "host", "") if request.client else ""
+    if client_host not in _LOCAL_HOSTS:
+        raise HTTPException(status_code=403, detail="Client registration is restricted to loopback.")
+
+    provided = _extract_bearer_or_api_token(request)
+    expected_mcp = get_expected_mcp_token()
+    valid_tokens = [tok for tok in (expected_mcp, LOCAL_API_KEY, raw_env_key) if tok]
+    if valid_tokens and not (provided and any(hmac.compare_digest(provided, v) for v in valid_tokens)):
+        raise HTTPException(status_code=401, detail="Unauthorized: Valid Bearer or API key required.")
+
+    body = await request.json()
+    pub_input = body.get("identity_public_v2") or body.get("pub")
+    if not pub_input:
+        raise HTTPException(status_code=400, detail="Missing 'identity_public_v2' or 'pub'.")
+    label = str(body.get("label", "client"))
+    try:
+        res = register_trusted_client(pub_input, label=label)
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"Invalid IdentityPublicV2: {e}")
+    return {"status": "ok", **res}
+
+
+@app.post("/api/shutdown")
 @app.post("/shutdown")
-async def shutdown():
+async def shutdown(request: Request):
+    from fastapi import HTTPException
+
+    enforce = (
+        os.environ.get("ENFORCE_PQC_AUTH", "false").lower() in ("true", "1", "yes")
+        or os.environ.get("ENFORCE_MCP_AUTH", "false").lower() in ("true", "1", "yes")
+    )
+    if enforce and not getattr(request.state, "pqc_verified", False):
+        raise HTTPException(status_code=401, detail="Unauthorized: X-PQC-Sig-V2 required for shutdown.")
+
     log_message("[Server] Shutdown command received. The server is shutting down gracefully...")
 
     async def kill_process():

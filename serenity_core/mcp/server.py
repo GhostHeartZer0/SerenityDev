@@ -238,12 +238,23 @@ MCP_PROMPTS_DEFINITIONS = []
 
 
 def verify_mcp_auth(request: Request, optional: bool = False):
-    """Verifies PQC Bearer token if ENFORCE_MCP_AUTH is enabled."""
-    client_host = getattr(request.client, "host", "") if request.client else ""
-    if client_host in ("127.0.0.1", "::1", "localhost"):
+    """Verifies X-PQC-Sig-V2 (or Bearer token when PQC auth is not strictly enforced)."""
+    enforce_pqc = os.environ.get("ENFORCE_PQC_AUTH", "false").lower() in ("true", "1", "yes")
+    enforce_mcp = os.environ.get("ENFORCE_MCP_AUTH", "false").lower() in ("true", "1", "yes")
+
+    if getattr(request.state, "pqc_verified", False):
         return
 
-    if os.environ.get("ENFORCE_MCP_AUTH", "false").lower() in ("true", "1", "yes"):
+    client_host = getattr(request.client, "host", "") if request.client else ""
+    if client_host in ("127.0.0.1", "::1", "localhost") and not (enforce_pqc or enforce_mcp):
+        return
+
+    if enforce_pqc:
+        if optional and not request.headers.get("X-PQC-Sig-V2"):
+            return
+        raise HTTPException(status_code=401, detail="Unauthorized: Valid X-PQC-Sig-V2 signature required for MCP.")
+
+    if enforce_mcp:
         expected_token = get_expected_mcp_token()
         
         auth_header = request.headers.get("authorization", "").strip()

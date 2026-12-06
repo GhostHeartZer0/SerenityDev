@@ -22,6 +22,8 @@ BLOCKED_FILES = [
     r"^System/vault/.*",
     r"^System/config\.json$",
     r"^.*\.sqlite3?$",
+    r"^.*\.dpapi$",
+    r"^.*\.serenity_dev_identity_v2\.json$",
 ]
 
 SECRET_PATTERNS = [

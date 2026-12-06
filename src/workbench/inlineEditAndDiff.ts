@@ -1,7 +1,7 @@
 import * as http from 'http';
 import * as path from 'path';
 import * as vscode from 'vscode';
-import { API_BASE, getAuthToken, SERVER_HOST, SERVER_PORT, workbenchHttp } from './httpClient.js';
+import { API_BASE, buildPqcAuthHeaders, SERVER_HOST, SERVER_PORT, workbenchHttp } from './httpClient.js';
 
 interface PendingFileEdit {
     backupId: string;
@@ -182,7 +182,7 @@ export function registerInlineEditAndDiff(context: vscode.ExtensionContext): voi
                         workspace_dir: wsDir,
                         stateless: true,
                     });
-                    const authToken = getAuthToken();
+                    const authHeaders = buildPqcAuthHeaders('POST', '/ask_stream', bodyStr);
                     const req = http.request({
                         hostname: SERVER_HOST,
                         port: SERVER_PORT,
@@ -191,7 +191,7 @@ export function registerInlineEditAndDiff(context: vscode.ExtensionContext): voi
                         headers: {
                             'Content-Type': 'application/json',
                             'Content-Length': Buffer.byteLength(bodyStr),
-                            ...(authToken ? { 'Authorization': `Bearer ${authToken}` } : {}),
+                            ...authHeaders,
                         },
                     }, (res) => {
                         let buf = '';

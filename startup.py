@@ -79,12 +79,20 @@ def initialize_environment():
     if activated_venv:
         print(f"[+] Virtual Environment Activated: {activated_venv}")
 
-    env_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
+    script_env_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
+    data_dir = os.environ.get("SERENITY_DATA_DIR")
+    if data_dir:
+        os.makedirs(os.path.abspath(data_dir), exist_ok=True)
+        env_path = os.path.join(os.path.abspath(data_dir), ".env")
+    else:
+        env_path = script_env_path
+
+    load_target = env_path if os.path.exists(env_path) else script_env_path
     try:
         from dotenv import load_dotenv
-        load_dotenv(dotenv_path=env_path)
+        load_dotenv(dotenv_path=load_target)
     except ImportError:
-        _load_env_file(env_path)
+        _load_env_file(load_target)
     
     api_key = os.getenv("LOCAL_API_KEY") or os.getenv("LOCALAPI_KEY") or os.getenv("LOCALAPIKEY")
     
@@ -93,7 +101,7 @@ def initialize_environment():
         try:
             from seal_secrets import seal_secret, update_env_file
             sealed = seal_secret("serenity_local_session_master_key")
-            update_env_file(sealed)
+            update_env_file(sealed, env_path=env_path)
             os.environ["LOCAL_API_KEY"] = sealed
             api_key = sealed
             print(f"[+] Successfully generated and sealed hardware key into {env_path}")
@@ -107,12 +115,24 @@ def initialize_environment():
             "Shutting down to prevent insecure operation."
         )
 
-    if not api_key.startswith("pqc_v1:"):
-        print("[*] Encrypting raw key to pqc_v1 format...")
+    if api_key.startswith("pqc_v1:"):
+        print("[*] Migrating legacy pqc_v1 key to pqc_v2 (DPAPI)...")
+        try:
+            from seal_secrets import seal_secret, unseal_secret, update_env_file
+            plain = unseal_secret(api_key)
+            sealed = seal_secret(plain)
+            update_env_file(sealed, env_path=env_path)
+            os.environ["LOCAL_API_KEY"] = sealed
+            api_key = sealed
+        except Exception as e:
+            print(f"[!] Warning during pqc_v1 -> pqc_v2 key migration: {e}")
+
+    if not api_key.startswith("pqc_v2:") and not api_key.startswith("pqc_v1:"):
+        print("[*] Encrypting raw key to pqc_v2 format...")
         try:
             from seal_secrets import seal_secret, update_env_file
             sealed = seal_secret(api_key)
-            update_env_file(sealed)
+            update_env_file(sealed, env_path=env_path)
             os.environ["LOCAL_API_KEY"] = sealed
             api_key = sealed
         except Exception as e:
@@ -120,5 +140,5 @@ def initialize_environment():
                 f"CRITICAL ERROR: [Auth] Failed to auto-encrypt key: {e}\n"
                 "The server will not run on unencrypted keys."
             )
-    print("[+] Environment Validated: Hardware-bound identity confirmed.")
+    print("[+] Environment Validated: DPAPI-bound PQC v2 identity confirmed.")
 

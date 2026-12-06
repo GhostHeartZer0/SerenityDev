@@ -33,6 +33,7 @@ gemma-4 locally run.txt
 *.pem
 *.key
 *.crt
+*.dpapi
 rootCA.pem
 rootCA.key
 rootCA.crt
@@ -44,6 +45,9 @@ cert.key
 VSCodium-*/
 extensions/serenity-dev/
 resources/
+user-data/
+user-extensions/
+.serenity_cache/certs/
 
 # Local Config & IDE
 .idea/

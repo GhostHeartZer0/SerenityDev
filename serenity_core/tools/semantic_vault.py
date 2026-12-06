@@ -26,6 +26,8 @@ except ImportError:
     _tspython = None
 
 from serenity_core import state
+from serenity_core.security import pqc_crypto
+from serenity_core.security.vault import SerenityKeyVault
 
 _SKIP_DIRS: Set[str] = {
     ".git",
@@ -290,6 +292,7 @@ class SemanticVault:
     ) -> int:
         if not turn_uuid:
             turn_uuid = str(uuid.uuid4())
+        master_key = SerenityKeyVault.get_master_key()
         with self._get_connection() as conn:
             cursor = conn.cursor()
             cursor.execute(
@@ -301,10 +304,10 @@ class SemanticVault:
                 VALUES (?, ?, ?, ?, ?, 0, ?, ?)
                 """,
                 (
-                    user_input,
-                    thought_stream,
-                    final_response,
-                    json.dumps(affect_state or {}),
+                    pqc_crypto.seal_column(user_input, master_key, "sv:user_input"),
+                    pqc_crypto.seal_column(thought_stream, master_key, "sv:thought_stream"),
+                    pqc_crypto.seal_column(final_response, master_key, "sv:final_response"),
+                    pqc_crypto.seal_column(json.dumps(affect_state or {}), master_key, "sv:affect_state"),
                     int(time.time() * 1000),
                     float(importance_weight),
                     turn_uuid,
@@ -330,13 +333,16 @@ class SemanticVault:
         low_insight = clean_insight.lower()
         if any(pat in low_insight for pat in self.SLOP_PATTERNS):
             return -1
+        master_key = SerenityKeyVault.get_master_key()
         with self._get_connection() as conn:
             cursor = conn.cursor()
             last_row = cursor.execute(
                 "SELECT insight FROM distilled_insights ORDER BY id DESC LIMIT 1"
             ).fetchone()
-            if last_row and str(last_row[0] or "").strip().lower() == low_insight:
-                return -1
+            if last_row:
+                last_plain = pqc_crypto.unseal_column(last_row[0], master_key, "sv:insight") or ""
+                if last_plain.strip().lower() == low_insight:
+                    return -1
             cursor.execute(
                 """
                 INSERT INTO distilled_insights (
@@ -346,9 +352,9 @@ class SemanticVault:
                 VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
-                    clean_insight,
-                    json.dumps(emotional_shift or {}),
-                    json.dumps(world_delta or {}),
+                    pqc_crypto.seal_column(clean_insight, master_key, "sv:insight"),
+                    pqc_crypto.seal_column(json.dumps(emotional_shift or {}), master_key, "sv:emotional_shift"),
+                    pqc_crypto.seal_column(json.dumps(world_delta or {}), master_key, "sv:world_delta"),
                     concept_family,
                     float(importance_weight),
                     float(dominance_weight),
@@ -358,7 +364,23 @@ class SemanticVault:
             conn.commit()
             return int(cursor.lastrowid or 0)
 
+    def _decode_insight_row(self, row: sqlite3.Row, master_key: bytes) -> Dict[str, Any]:
+        insight_plain = pqc_crypto.unseal_column(row["insight"], master_key, "sv:insight") or ""
+        emo_plain = pqc_crypto.unseal_column(row["emotional_shift"], master_key, "sv:emotional_shift") or "{}"
+        world_plain = pqc_crypto.unseal_column(row["world_delta"], master_key, "sv:world_delta") or "{}"
+        return {
+            "id": row["id"],
+            "insight": insight_plain,
+            "emotional_shift": json.loads(emo_plain),
+            "world_delta": json.loads(world_plain),
+            "concept_family": row["concept_family"] or "general",
+            "importance_weight": float(row["importance_weight"] or 1.0),
+            "dominance_weight": float(row["dominance_weight"] or 0.5),
+            "timestamp": row["timestamp"],
+        }
+
     def get_recent_grounding(self, limit: int = 6) -> List[Dict[str, Any]]:
+        master_key = SerenityKeyVault.get_master_key()
         with self._get_connection() as conn:
             rows = conn.execute(
                 """
@@ -370,19 +392,7 @@ class SemanticVault:
                 """,
                 (limit,),
             ).fetchall()
-            return [
-                {
-                    "id": row["id"],
-                    "insight": row["insight"],
-                    "emotional_shift": json.loads(row["emotional_shift"] or "{}"),
-                    "world_delta": json.loads(row["world_delta"] or "{}"),
-                    "concept_family": row["concept_family"] or "general",
-                    "importance_weight": float(row["importance_weight"] or 1.0),
-                    "dominance_weight": float(row["dominance_weight"] or 0.5),
-                    "timestamp": row["timestamp"],
-                }
-                for row in rows
-            ]
+            return [self._decode_insight_row(row, master_key) for row in rows]
 
     def get_grounding_for_prompt(self, user_input: str, limit: int = 6) -> List[Dict[str, Any]]:
         tokens = list(
@@ -394,37 +404,26 @@ class SemanticVault:
         )[:10]
         matched: List[Dict[str, Any]] = []
         if tokens:
+            master_key = SerenityKeyVault.get_master_key()
             with self._get_connection() as conn:
                 try:
-                    conds = " OR ".join(["insight LIKE ? OR concept_family LIKE ?" for _ in tokens])
-                    params: List[Any] = []
-                    for t in tokens:
-                        p = f"%{t}%"
-                        params.extend([p, p])
                     rows = conn.execute(
-                        f"""
+                        """
                         SELECT id, insight, emotional_shift, world_delta, concept_family,
                                importance_weight, dominance_weight, timestamp
                         FROM distilled_insights
-                        WHERE {conds}
                         ORDER BY importance_weight DESC, timestamp DESC
-                        LIMIT ?
-                        """,
-                        (*params, limit),
+                        LIMIT 200
+                        """
                     ).fetchall()
                     for row in rows:
-                        matched.append(
-                            {
-                                "id": row["id"],
-                                "insight": row["insight"],
-                                "emotional_shift": json.loads(row["emotional_shift"] or "{}"),
-                                "world_delta": json.loads(row["world_delta"] or "{}"),
-                                "concept_family": row["concept_family"] or "general",
-                                "importance_weight": float(row["importance_weight"] or 1.0),
-                                "dominance_weight": float(row["dominance_weight"] or 0.5),
-                                "timestamp": row["timestamp"],
-                            }
-                        )
+                        decoded = self._decode_insight_row(row, master_key)
+                        ins_low = decoded["insight"].lower()
+                        fam_low = decoded["concept_family"].lower()
+                        if any(t in ins_low or t in fam_low for t in tokens):
+                            matched.append(decoded)
+                            if len(matched) >= limit:
+                                break
                 except Exception:
                     pass
         if len(matched) < limit:

@@ -15,6 +15,59 @@ import java.io.IOException
 class SerenityDevAction : AnAction() {
     private val client = OkHttpClient()
     private val sessionId = java.util.UUID.randomUUID().toString()
+    private val baseUrl = "http://localhost:8002"
+
+    @Volatile
+    private var registeredFp: String? = null
+
+    private fun registerClient(identity: PqcAuthV2.IdentityPrivateV2, apiKey: String): Boolean {
+        val pub = identity.publicIdentity
+        val fp = pub.fpV2()
+        val regJson = """{"fp_v2":"$fp","identity_public_v2":"${PqcAuthV2.b64uEncode(pub.toBytes())}","kem_x25519_pk":"${PqcAuthV2.b64uEncode(pub.kemX25519Pk)}","kem_mlkem768_pk":"${PqcAuthV2.b64uEncode(pub.kemMlkem768Pk)}","sig_ed25519_pk":"${PqcAuthV2.b64uEncode(pub.sigEd25519Pk)}","sig_mldsa65_pk":"${PqcAuthV2.b64uEncode(pub.sigMldsa65Pk)}","client":"jetbrains-plugin"}"""
+        val regBytes = regJson.toByteArray(Charsets.UTF_8)
+        val regBody = regBytes.toRequestBody("application/json".toMediaType())
+        val sigHeaders = PqcAuthV2.signHttpRequestV2(identity, "POST", "/api/pqc/register-client", regBytes)
+
+        val reqBuilder = Request.Builder()
+            .url("$baseUrl/api/pqc/register-client")
+            .post(regBody)
+        for ((k, v) in sigHeaders) {
+            reqBuilder.header(k, v)
+        }
+        if (apiKey.isNotBlank()) {
+            reqBuilder.header("X-API-Key", apiKey)
+            reqBuilder.header("Authorization", "Bearer $apiKey")
+        }
+
+        return client.newCall(reqBuilder.build()).execute().use { resp ->
+            if (resp.isSuccessful) {
+                registeredFp = fp
+                true
+            } else {
+                false
+            }
+        }
+    }
+
+    private fun buildAskRequest(
+        identity: PqcAuthV2.IdentityPrivateV2,
+        payloadBytes: ByteArray,
+        apiKey: String
+    ): Request {
+        val body = payloadBytes.toRequestBody("application/json".toMediaType())
+        val sigHeaders = PqcAuthV2.signHttpRequestV2(identity, "POST", "/ask", payloadBytes)
+        val requestBuilder = Request.Builder()
+            .url("$baseUrl/ask")
+            .post(body)
+        for ((k, v) in sigHeaders) {
+            requestBuilder.header(k, v)
+        }
+        if (apiKey.isNotBlank()) {
+            requestBuilder.header("X-API-Key", apiKey)
+            requestBuilder.header("Authorization", "Bearer $apiKey")
+        }
+        return requestBuilder.build()
+    }
 
     private fun escapeJsonString(str: String): String {
         val builder = StringBuilder()
@@ -68,21 +121,34 @@ class SerenityDevAction : AnAction() {
                 val escapedContext = escapeJsonString(contextText)
 
                 val jsonPayload = """{"prompt": "$escapedPrompt", "context": "$escapedContext", "session_id": "$sessionId"}"""
-                val body = jsonPayload.toRequestBody("application/json".toMediaType())
-
+                val payloadBytes = jsonPayload.toByteArray(Charsets.UTF_8)
                 val apiKey = System.getenv("LOCAL_API_KEY") ?: System.getenv("SERENITY_API_KEY") ?: ""
-                val requestBuilder = Request.Builder()
-                    .url("http://localhost:8002/ask")
-                    .post(body)
 
-                if (apiKey.isNotBlank()) {
-                    requestBuilder.header("X-API-Key", apiKey)
-                    requestBuilder.header("Authorization", "Bearer $apiKey")
+                val identity = PqcAuthV2.loadOrCreateIdentity()
+                val fp = identity.publicIdentity.fpV2()
+                if (registeredFp != fp) {
+                    try {
+                        registerClient(identity, apiKey)
+                    } catch (_: IOException) {
+                        // Proceed to /ask; if server requires registration it will return 401 and trigger retry
+                    }
                 }
-                val request = requestBuilder.build()
 
-                client.newCall(request).execute().use { response ->
-                    val responseBody = response.body?.string() ?: "{}"
+                var response = client.newCall(buildAskRequest(identity, payloadBytes, apiKey)).execute()
+                if (response.code == 401) {
+                    val registered = try {
+                        registerClient(identity, apiKey)
+                    } catch (_: IOException) {
+                        false
+                    }
+                    if (registered) {
+                        response.close()
+                        response = client.newCall(buildAskRequest(identity, payloadBytes, apiKey)).execute()
+                    }
+                }
+
+                response.use { res ->
+                    val responseBody = res.body?.string() ?: "{}"
 
                     // Parse answer field from JSON response via Gson bundled in IntelliJ SDK
                     var answer = try {

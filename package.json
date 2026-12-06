@@ -2,7 +2,7 @@
   "name": "SerenityDev",
   "displayName": "Serenity Dev",
   "description": "Local Python Agent interface running on llama.cpp with llama-server backend.",
-  "version": "1.8.1",
+  "version": "1.8.2",
   "publisher": "GhostHeartZer0",
   "repository": {
     "type": "git",
@@ -108,8 +108,16 @@
         "title": "Serenity: Restart Server"
       },
       {
+        "command": "serenity.loadModel",
+        "title": "Serenity: Load Active Model"
+      },
+      {
         "command": "serenity.unloadModel",
         "title": "Serenity: Unload Model (Free VRAM)"
+      },
+      {
+        "command": "serenity.resetSession",
+        "title": "Serenity: Reset Session & Soft-Reload"
       },
       {
         "command": "serenity.setKVCache",
@@ -173,7 +181,7 @@
       },
       {
         "command": "serenity.toggleWorkflow",
-        "title": "Serenity: Toggle Optional 5-Stage Workflow"
+        "title": "Serenity: Toggle 4-Stage Iterative Workflow"
       },
       {
         "command": "serenity.inlineEdit",
@@ -207,6 +215,14 @@
       {
         "command": "serenity.gitResolveMergeConflict",
         "title": "Serenity: Resolve Merge Conflict"
+      },
+      {
+        "command": "serenity.focusChat",
+        "title": "Serenity: Focus Chat Window"
+      },
+      {
+        "command": "serenity.compactContext",
+        "title": "Serenity: Compact Context"
       }
     ],
     "menus": {
@@ -220,16 +236,32 @@
     },
     "keybindings": [
       {
+        "command": "serenity.focusChat",
+        "key": "ctrl+l",
+        "mac": "cmd+l"
+      },
+      {
+        "command": "serenity.focusChat",
+        "key": "ctrl+alt+i",
+        "mac": "cmd+alt+i"
+      },
+      {
+        "command": "serenity.inlineEdit",
+        "key": "ctrl+i",
+        "mac": "cmd+i",
+        "when": "editorTextFocus && !editorReadonly"
+      },
+      {
         "command": "serenity.inlineEdit",
         "key": "ctrl+k",
         "mac": "cmd+k",
-        "when": "editorTextFocus && editorHasSelection"
+        "when": "editorTextFocus && !editorReadonly && editorHasSelection"
       },
       {
         "command": "serenity.inlineEdit",
         "key": "ctrl+shift+k",
         "mac": "cmd+shift+k",
-        "when": "editorTextFocus"
+        "when": "editorTextFocus && !editorReadonly"
       }
     ],
     "themes": [
@@ -301,6 +333,16 @@
           "type": "string",
           "default": "",
           "description": "Optional Bearer authentication token for communicating with secure SerenityDev MCP server."
+        },
+        "serenitydev.persistSettings": {
+          "type": "boolean",
+          "default": true,
+          "description": "Persist model configurations, per-model profiles, and sampling settings across sessions."
+        },
+        "serenitydev.injectAgentsMd": {
+          "type": "boolean",
+          "default": true,
+          "description": "Automatically inject workspace/user AGENTS.md and rules into SerenityDev system prompts."
         }
       }
     }
@@ -319,7 +361,11 @@
     "lint": "eslint src",
     "test": "vscode-test"
   },
-  "dependencies": {},
+  "dependencies": {
+    "@noble/curves": "^2.4.0",
+    "@noble/hashes": "^2.4.0",
+    "@noble/post-quantum": "^0.7.1"
+  },
   "devDependencies": {
     "@types/mocha": "^10.0.10",
     "@types/node": "^22.20.1",

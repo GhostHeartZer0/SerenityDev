@@ -274,10 +274,12 @@ def main():
 
     port = int(os.environ.get("NATIVE_MCP_PORT", "8443"))
     ca_port = 8089
+    allow_legacy_ca_http = os.environ.get("SERENITY_ALLOW_LEGACY_CA_HTTP", "0").lower() in ("1", "true", "yes")
 
     # Auto-free ports if held by stale background instances
     free_port(port)
-    free_port(ca_port)
+    if allow_legacy_ca_http:
+        free_port(ca_port)
 
     local_ip = get_local_ip()
     ca_cert_path, cert_path, key_path = ensure_pqc_root_ca_and_cert()
@@ -287,19 +289,26 @@ def main():
     if not raw_token:
         os.environ["SERENITY_MCP_TOKEN"] = token
 
-    # Spin up CA download server on port 8089
-    start_ca_downloader_server(ca_cert_path, port=ca_port)
+    from serenity_core.security.vault import get_server_public_identity_info
+    id_info = get_server_public_identity_info()
+
+    # Legacy unauthenticated CA HTTP server is disabled by default; opt-in via SERENITY_ALLOW_LEGACY_CA_HTTP=1
+    if allow_legacy_ca_http:
+        start_ca_downloader_server(ca_cert_path, port=ca_port)
 
     print("\n=======================================================")
     print("      SERENITYDEV PQC SECURE HTTPS MCP SERVER          ")
     print("=======================================================")
     print(f" Local Machine IP : {local_ip}")
     print(f" Native Port      : {port}")
+    print(f" PQC fp_v2 Pin    : {id_info['fp_v2']}")
+    print(f" Identity URL     : https://{local_ip}:{port}/api/pqc/identity")
     print("-------------------------------------------------------")
-    print(" STEP 1: INSTALL ROOT CA ON PHONE (If not already installed)")
-    print(f"   Download URL   : http://{local_ip}:{ca_port}/rootCA.pem")
-    print("   Action         : Open link in phone browser → Download")
-    print("                    Settings → Security → Install Certificate → CA Cert")
+    if allow_legacy_ca_http:
+        print(" LEGACY CA HTTP ENABLED (SERENITY_ALLOW_LEGACY_CA_HTTP=1)")
+        print(f"   Download URL   : http://{local_ip}:{ca_port}/rootCA.pem")
+    else:
+        print(f" Root CA Path     : {ca_cert_path} (legacy :8089 HTTP disabled)")
     print("-------------------------------------------------------")
     print(" STEP 2: ADD MCP SERVER IN GOOGLE AI EDGE GALLERY")
     print(f"   MCP Server URL : https://{local_ip}:{port}/mcp")

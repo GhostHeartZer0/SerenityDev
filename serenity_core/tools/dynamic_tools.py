@@ -13,6 +13,8 @@ import time
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
 
+from serenity_core.security import pqc_crypto
+from serenity_core.security.vault import load_or_create_server_identity
 from serenity_core.tools.executor import get_primary_workspace_dir
 from serenity_core.tools.approval import global_approval_broker
 
@@ -53,6 +55,63 @@ def _compute_file_hash(file_path: str) -> str:
         for chunk in iter(lambda: f.read(65536), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+def _manifest_path(tools_dir: str) -> str:
+    return os.path.join(tools_dir, "manifest.pqc.json")
+
+
+def _load_verified_manifest(tools_dir: str) -> Tuple[Dict[str, str], bool, str]:
+    """Loads and verifies .serenity/tools/manifest.pqc.json (CTX_MANIFEST)."""
+    mpath = _manifest_path(tools_dir)
+    if not os.path.isfile(mpath):
+        return {}, True, "no_manifest"
+    try:
+        with open(mpath, "r", encoding="utf-8") as fp:
+            data = json.load(fp)
+        if not isinstance(data, dict):
+            return {}, False, "manifest_invalid_format"
+        if data.get("v") != 2 or data.get("alg") != "Ed25519-MLDSA65" or data.get("ctx") != pqc_crypto.CTX_MANIFEST:
+            return {}, False, "manifest_unsupported_header"
+        sig_b64 = data.get("sig", "")
+        if not sig_b64:
+            return {}, False, "manifest_unsigned"
+        server_pub = load_or_create_server_identity().public_identity()
+        if data.get("kid") != server_pub.fingerprint():
+            return {}, False, "manifest_kid_mismatch"
+        body = {k: v for k, v in data.items() if k != "sig"}
+        if not pqc_crypto.hybrid_verify(
+            server_pub,
+            pqc_crypto.CTX_MANIFEST,
+            pqc_crypto.canonical_json(body),
+            pqc_crypto.b64u_decode(sig_b64),
+        ):
+            return {}, False, "manifest_signature_invalid"
+        hashes = data.get("hashes")
+        if not isinstance(hashes, dict):
+            return {}, False, "manifest_missing_hashes"
+        return {str(k): str(v) for k, v in hashes.items()}, True, "ok"
+    except Exception as e:
+        return {}, False, f"manifest_error: {e}"
+
+
+def _save_signed_manifest(tools_dir: str, hashes: Dict[str, str]) -> None:
+    """Signs and atomically writes .serenity/tools/manifest.pqc.json with CTX_MANIFEST."""
+    server_priv = load_or_create_server_identity()
+    body = {
+        "v": 2,
+        "alg": "Ed25519-MLDSA65",
+        "kid": server_priv.public_identity().fingerprint(),
+        "ctx": pqc_crypto.CTX_MANIFEST,
+        "hashes": {str(k): str(v) for k, v in sorted(hashes.items())},
+    }
+    sig_v2 = pqc_crypto.hybrid_sign(
+        server_priv,
+        pqc_crypto.CTX_MANIFEST,
+        pqc_crypto.canonical_json(body),
+    )
+    body["sig"] = pqc_crypto.b64u_encode(sig_v2)
+    pqc_crypto._atomic_write_bytes(_manifest_path(tools_dir), json.dumps(body, indent=2).encode("utf-8"))
 
 
 def _sanitized_env() -> Dict[str, str]:
@@ -129,12 +188,26 @@ class DynamicToolRegistry:
         self._discover_tools()
         return list(self._tool_files.keys())
 
+    def verify_manifest(self) -> Tuple[bool, str]:
+        _, ok, reason = _load_verified_manifest(self.tools_dir)
+        return ok, reason
+
     def is_file_approved(self, file_path: str) -> bool:
         abs_path = os.path.abspath(file_path)
-        expected = _approved_tool_hashes.get(abs_path)
-        if not expected or not os.path.isfile(abs_path):
+        if not os.path.isfile(abs_path):
             return False
-        return _compute_file_hash(abs_path) == expected
+        hashes, ok, _ = _load_verified_manifest(self.tools_dir)
+        if not ok:
+            return False
+        fname = os.path.basename(abs_path)
+        expected = hashes.get(fname)
+        if not expected:
+            return False
+        actual = _compute_file_hash(abs_path)
+        if actual != expected:
+            return False
+        _approved_tool_hashes[abs_path] = expected
+        return True
 
     async def register_tool_file(
         self,
@@ -148,19 +221,23 @@ class DynamicToolRegistry:
             return False, f"Tool file not found: {abs_path}"
 
         current_hash = _compute_file_hash(abs_path)
-        if _approved_tool_hashes.get(abs_path) == current_hash:
+        fname = os.path.basename(abs_path)
+        hashes, manifest_ok, manifest_reason = _load_verified_manifest(self.tools_dir)
+        if manifest_ok and hashes.get(fname) == current_hash:
+            _approved_tool_hashes[abs_path] = current_hash
             return True, "already_approved"
 
         if not global_approval_broker.is_ide_connected():
-            return False, "IDE is not connected; cannot request registration approval."
+            return False, f"IDE is not connected; cannot request registration approval ({manifest_reason})."
 
-        had_prior = abs_path in _approved_tool_hashes
-        action_label = "Re-review modified" if had_prior else "Register new"
-        desc = f"{action_label} dynamic tool '{os.path.basename(abs_path)}' [sha256:{current_hash[:12]}]"
+        had_prior = (fname in hashes) or (abs_path in _approved_tool_hashes) or (not manifest_ok)
+        action_label = "Re-review modified/unverified" if had_prior else "Register new"
+        desc = f"{action_label} dynamic tool '{fname}' [sha256:{current_hash[:12]}]"
         meta = {
             "file_path": abs_path,
-            "tool_name": os.path.splitext(os.path.basename(abs_path))[0],
+            "tool_name": os.path.splitext(fname)[0],
             "sha256": current_hash,
+            "manifest_status": manifest_reason,
             "previous_content": previous_content or "",
         }
         approval = global_approval_broker.create_pending(
@@ -178,6 +255,10 @@ class DynamicToolRegistry:
             _approved_tool_hashes.pop(abs_path, None)
             return False, "file_hash_changed_during_review"
 
+        # If manifest was tampered/corrupted, start a fresh manifest containing only this newly approved tool
+        new_hashes = dict(hashes) if manifest_ok else {}
+        new_hashes[fname] = current_hash
+        _save_signed_manifest(self.tools_dir, new_hashes)
         _approved_tool_hashes[abs_path] = current_hash
         return True, msg
 
@@ -263,11 +344,11 @@ async def execute_dynamic_tool(
     if not exec_ok:
         return DynamicToolExecutionResult(error=f"Tool execution denied or timed out: {decision_msg}", success=False)
 
-    # TOCTOU check: ensure file hash did not change after approval
-    if _compute_file_hash(file_path) != approved_hash:
+    # TOCTOU check: ensure file hash and signed manifest did not change after approval
+    if _compute_file_hash(file_path) != approved_hash or not registry.is_file_approved(file_path):
         _approved_tool_hashes.pop(os.path.abspath(file_path), None)
         return DynamicToolExecutionResult(
-            error="Dynamic tool file hash changed after approval; fresh diff review required.",
+            error="Dynamic tool file hash or signed manifest changed after approval; fresh diff review required.",
             success=False,
         )
 

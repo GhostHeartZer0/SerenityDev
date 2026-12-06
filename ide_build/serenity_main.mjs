@@ -130,12 +130,14 @@ function shutdownSidecar() {
     sidecarProc = null;
     if (proc && proc.pid) {
         try {
+            const token = process.env.SERENITY_MCP_TOKEN?.trim();
             const req = http.request({
                 hostname: '127.0.0.1',
                 port: activeSerenityPort,
                 path: '/api/shutdown',
                 method: 'POST',
                 timeout: 500,
+                ...(token ? { headers: { Authorization: `Bearer ${token}` } } : {}),
             });
             req.on('error', () => {});
             req.end();
@@ -173,11 +175,45 @@ async function bootstrapSidecar() {
         return;
     }
 
+    const baseCache = process.env.SERENITY_DATA_DIR || path.join(ideRoot, 'data', 'serenity_cache');
+    const logDir = path.join(baseCache, 'logs');
+    try { fs.mkdirSync(logDir, { recursive: true }); } catch { /* ignore */ }
+    let stdioOpt = 'ignore';
+    try {
+        const logFd = fs.openSync(path.join(logDir, 'sidecar.log'), 'a');
+        stdioOpt = ['ignore', logFd, logFd];
+    } catch { /* fallback to ignore */ }
+
+    let modelsPathEnv = process.env.SERENITY_MODELS_PATH || '';
+    if (!modelsPathEnv) {
+        for (const settingsCandidate of [
+            path.join(ideRoot, 'data', 'user-data', 'User', 'settings.json'),
+            path.join(ideRoot, 'user-data', 'User', 'settings.json'),
+        ]) {
+            try {
+                if (fs.existsSync(settingsCandidate)) {
+                    const rawSettings = fs.readFileSync(settingsCandidate, 'utf8');
+                    const parsed = JSON.parse(rawSettings);
+                    if (parsed && typeof parsed['serenitydev.modelsPath'] === 'string' && parsed['serenitydev.modelsPath'].trim()) {
+                        modelsPathEnv = parsed['serenitydev.modelsPath'].trim();
+                        break;
+                    }
+                }
+            } catch { /* ignore malformed settings */ }
+        }
+    }
+
     sidecarProc = cp.spawn(pythonPath, [serverScript], {
         cwd,
-        env: { ...process.env, PYTHONUNBUFFERED: '1', SERENITY_PORT: String(activeSerenityPort) },
+        env: {
+            ...process.env,
+            PYTHONUNBUFFERED: '1',
+            SERENITY_PORT: String(activeSerenityPort),
+            SERENITY_DATA_DIR: baseCache,
+            ...(modelsPathEnv ? { SERENITY_MODELS_PATH: modelsPathEnv } : {}),
+        },
         windowsHide: true,
-        stdio: 'ignore',
+        stdio: stdioOpt,
     });
     sidecarProc.on('exit', () => { sidecarProc = null; });
 

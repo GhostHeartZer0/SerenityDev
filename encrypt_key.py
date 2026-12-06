@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
 """
 encrypt_key.py
-Utility script to encrypt a raw API key into a hardware-bound pqc_v1:... blob for .env
+Utility script to encrypt a raw API key into a DPAPI-bound pqc_v2:... blob for .env
 """
 import sys
 import os
 
-# Ensure serenitydevserver directory is in path
+# Ensure repo root is in path
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from serenitydevserver import SerenityKeyVault
+from serenity_core.security.vault import SerenityKeyVault
 
 def main():
     if len(sys.argv) < 2:

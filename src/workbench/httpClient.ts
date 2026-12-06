@@ -1,5 +1,6 @@
 import * as http from 'http';
-import * as vscode from 'vscode';
+import { signHttpRequestV2, utf8 } from '../crypto/pqcCrypto.js';
+import { getCachedIdentityV2, getCachedMcpToken } from '../crypto/secretStorageManager.js';
 
 export const SERVER_HOST = '127.0.0.1';
 export const SERVER_PORT = Number(process.env.SERENITY_PORT || '8002');
@@ -7,7 +8,49 @@ export const SERVER_BASE = `http://${SERVER_HOST}:${SERVER_PORT}`;
 export const API_BASE = `${SERVER_BASE}/api`;
 
 export function getAuthToken(): string | undefined {
-    return process.env.SERENITY_MCP_TOKEN || vscode.workspace.getConfiguration('serenitydev').get<string>('mcpToken')?.trim() || undefined;
+    return getCachedMcpToken();
+}
+
+export function buildPqcAuthHeaders(
+    method: string,
+    path: string,
+    body?: string | Uint8Array
+): Record<string, string> {
+    const headers: Record<string, string> = {};
+    const authToken = getAuthToken();
+    if (authToken) {
+        headers['Authorization'] = `Bearer ${authToken}`;
+    }
+    const id = getCachedIdentityV2();
+    if (id) {
+        const bodyBytes =
+            body === undefined ? new Uint8Array(0) : typeof body === 'string' ? utf8(body) : body;
+        const pqcHeaders = signHttpRequestV2(id.privateKey, id.publicKey, method, path, bodyBytes);
+        Object.assign(headers, pqcHeaders);
+    }
+    return headers;
+}
+
+export async function registerPqcClient(): Promise<boolean> {
+    const id = getCachedIdentityV2();
+    if (!id) {
+        return false;
+    }
+    try {
+        const res = await workbenchHttp<{ ok?: boolean }>(
+            'POST',
+            `${API_BASE}/pqc/register-client`,
+            {
+                client_id: 'serenitydev-ide',
+                fp_v2: id.fpV2,
+                identity_public_v2_b64u: id.publicB64u,
+            },
+            3000
+        );
+        return res.status >= 200 && res.status < 300;
+    } catch {
+        return false;
+    }
 }
 
 export function workbenchHttp<T = any>(
@@ -21,15 +64,16 @@ export function workbenchHttp<T = any>(
         let settled = false;
         const u = new URL(url);
         const payload = body === undefined ? undefined : JSON.stringify(body);
-        const authToken = getAuthToken();
+        const reqPath = `${u.pathname}${u.search}`;
+        const authHeaders = buildPqcAuthHeaders(method, reqPath, payload);
         const req = http.request({
             hostname: u.hostname,
             port: Number(u.port || 80),
-            path: `${u.pathname}${u.search}`,
+            path: reqPath,
             method,
             headers: {
                 'Content-Type': 'application/json',
-                ...(authToken ? { 'Authorization': `Bearer ${authToken}` } : {}),
+                ...authHeaders,
                 ...(payload ? { 'Content-Length': Buffer.byteLength(payload) } : {}),
             },
         }, (res) => {

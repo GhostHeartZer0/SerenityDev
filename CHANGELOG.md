@@ -1,5 +1,75 @@
 # Change Log
+All notable changes to the 'SerenityDev' extension will be documented in this file.
+
+## [Unreleased]
+- **Post-Quantum Cryptography (PQC) v2 Migration (Wave 3)**:
+  - **Python Backend `:8002` & Auth (`serenity_core/security/pqc_crypto.py`, `serenity_core/security/middleware.py`, `serenity_core/api/routes.py`, `serenity_core/mcp/server.py`, `start_native_mcp.py`, `pre_commit_secret_check.py`)**:
+    - Replaced `SHA3-512(MAC || ts || secret)` in `PQCEnforcementMiddleware` with Hybrid `Ed25519 + ML-DSA-65` (`X-PQC-Sig-V2`, `X-PQC-Key-ID`, `X-PQC-Timestamp` ±30s, `X-PQC-Nonce` replay cache) via `pqc_crypto.verify_http_request_v2(..., ctx=CTX_AUTH)`; rejected legacy `X-PQC-Signature`; added v2 headers to `CORSMiddleware`.
+    - Added `GET /api/pqc/identity` and `POST /api/pqc/register-client`; upgraded `verify_mcp_auth` and `/api/shutdown` for `X-PQC-Sig-V2` enforcement; gated legacy `:8089` CA HTTP server behind `SERENITY_ALLOW_LEGACY_CA_HTTP=1`.
+  - **Vault, Session Rotation & LTM (`serenity_core/security/vault.py`, `seal_secrets.py`, `encrypt_key.py`, `startup.py`, `serenity_core/tools/semantic_vault.py`, `serenity_core/tools/dynamic_tools.py`)**:
+    - Migrated `pqc_v1:` secrets to `pqc_v2:` (`kdf_id=0x02` Windows DPAPI master key `.serenity_cache/.serenity_dev_master.dpapi`), keeping read-only `pqc_v1:` decrypt + auto re-seal; managed server `IdentityPrivateV2`/`IdentityPublicV2` and `trusted_clients_v2.json`.
+    - Fixed `SessionRotationManager` / `/api/session/rotate` to generate a fresh 32B per-epoch session key wrapped under DPAPI in `session_state.pqc`.
+    - Added `CTX_MANIFEST`-signed `.serenity/tools/manifest.pqc.json` for dynamic tools and AES-256-GCM column encryption (`seal_column`/`unseal_column`) in `SemanticVault`.
+  - **TypeScript Extension & Sidecar (`src/crypto/pqcCrypto.ts`, `src/crypto/secretStorageManager.ts`, `src/workbench/httpClient.ts`, `src/workbench/inlineEditAndDiff.ts`, `src/extension.ts`, `ide_build/serenity_main.mjs`, `package.json`)**:
+    - Bundled `@noble/post-quantum@0.7.1`, `@noble/curves@2.4.0`, `@noble/hashes@2.4.0`; stored `IdentityPrivateV2` seeds in `vscode.SecretStorage` and signed `:8002` requests with `X-PQC-Sig-V2` (zero edits to `StreamingThoughtFilter` / `chatWebviewHtml.ts`).
+  - **JetBrains Plugin (`jetbrains-plugin/src/main/kotlin/PqcAuthV2.kt`, `SerenityDevAction.kt`, `build.gradle.kts`)**:
+    - Added `org.bouncycastle:bcprov-jdk18on:1.87` lightweight API for `IdentityPublicV2`/`IdentityPrivateV2`, `Ed25519 + ML-DSA-65` signing, `PasswordSafe` persistence, and `X-PQC-Sig-V2` request signing.
+  - **Verification**: `pytest tests/test_pqc_serenitydev_v2.py tests/ -q` (`19 passed`), Node `dist/pqcCryptoV2.test.cjs` (`10/10` suites passed), `npm run compile` (0 errors), and JetBrains `.\gradlew.bat test` (`4 passed`, 0 failures).
+- **Agent Steering (src/extension.ts)**: Implemented silent interruption for mid-generation prompts by setting his._streamCancelledByUser = true before destroying the active HTTP request, preventing error dialogs in the UI.
+
+## Version 1.8.5 (UI Alignment & Autonomy/Permission Sync)
+- **Chat Webview & Settings UI Alignment**:
+  - Resolved mismatch between Chat Webview DOM IDs (`autonomySelect`, `permissionSelect`) and Settings/Backend config (`autonomy_level`, `permission_level`).
+  - Standardized control names and state synchronization for Autonomy and Permission levels across all UI components.
+  - Cleaned up redundant control elements in the Settings Panel.
+- **Documentation**: Updated `CHANGELOG.md` and `TODO.txt`.
+# Change Log
 All notable changes to the "SerenityDev" extension will be documented in this file.
+
+## Version 1.8.4 (SerenityIDE UI Polish, Persistence, Skills & Copilot/Sparkle Cleanup)
+- **Chat Webview Syntax & Smoothness (`src/workbench/chatWebviewHtml.ts`, `src/extension.ts`)**:
+  - Fixed `fenceRe` regex newline escaping (`Uncaught SyntaxError: Failed to execute 'write' on 'Document': Invalid regular expression: missing /`) that prevented webview script execution, froze the status badge on yellow, and disabled all buttons.
+  - Replaced `innerHTML +=` with `insertAdjacentHTML('beforeend', ...)` so active subagent DOM refs and `<details>` state are preserved; batched `streamThought` & `streamContent` via `requestAnimationFrame`; added smart bottom-lock scroll, auto-grow textarea, `Escape`-to-stop, `<summary>`-only thought toggle, delegated `data-action` click handling (fixing Windows backslash escaping in `reviewDiff`), and VS Code modal confirmation for `purgeMemories`.
+  - Added collapsible `🎛️ Controls` drawer, **Load / Unload** toggle (`serenity.loadModel` / `serenity.unloadModel`), **`🔄 Reset`** (`serenity.resetSession` with stream abort + session clear + `/api/restart` soft-reload + immediate rehydrate), and interactive **Autonomy (0–7)** selector.
+- **Persistence, Sampling & Autonomy (`serenity_core/state.py`, `serenity_core/inference/manager.py`, `serenity_core/orchestrator/engine.py`, `serenity_core/api/routes.py`, `src/workbench/settingsPanel.ts`, `package.json`)**:
+  - Moved runtime `serenity_config.json`, `models.json`, and `models_dirs.json` to `SERENITY_DATA_DIR` (seeded once from `workspace_dir`) so IDE rebuilds never wipe user settings.
+  - Added persisted `persist_settings` toggle (`serenitydev.persistSettings`), `inject_agents_md` toggle (`serenitydev.injectAgentsMd`), base sampling parameters (`temperature`, `top_p`, `top_k`, `min_p`, `repeat_penalty`, `max_tokens`), and per-model `model_profiles` persistence across model switches and sessions.
+  - Wired `top_p`, `top_k`, and `max_tokens` through `_call_stream_fn` and `generate_completion_stream` to `llama-server`; added `POST /api/control/load`, `POST /api/control/clear_compat`, `GET /api/skills`, non-blocking `GET /api/config`, and `unload_all_models()` on shutdown/lifespan exit.
+- **4-Stage Iterative Workflow & Plan State (`serenity_core/orchestrator/autonomy.py`, `serenity_core/tools/executor.py`)**:
+  - Updated `WORKFLOW_STAGES` to `Analyze & Plan -> Delegate & Execute -> Verify & Refine -> Confirm Tests Pass & Document` and fixed `create_or_update_plan` to write `state.active_system_plan`.
+- **Agents, Skills & `.env` Hygiene (`serenity_core/orchestrator/engine.py`, `.agents/skills/serenity-efficiency-guard/SKILL.md`, `startup.py`, `seal_secrets.py`, `ide_build/build_serenityide.py`)**:
+  - Added `serenity-efficiency-guard` skill; expanded skill/`AGENTS.md` discovery across workspace, user `~/.agents/`, and bundled `.agents/` (lifting `SKILL.md` cap to 8192 chars); bundled `.agents/` into `extensions/serenity-dev/`.
+  - Routed auto-generated `.env` to `SERENITY_DATA_DIR` in `startup.py` / `seal_secrets.py` so no `.env` leaks into bundled extensions.
+- **Copilot/Auth Scrub & SCM Sparkle (`ide_build/build_serenityide.py`, `ide_build/serenity_main.mjs`, `.vscode/settings.json`, `VSCodium-win32-x64-1.143.17232/data/user-data/User/settings.json`)**:
+  - Scrubbed GitHub Copilot, Apple, Google, and Microsoft URLs & auth providers from `defaultChatAgent` (setting `provider.default` / `provider.enterprise` to local `serenity-local` / `serenity-enterprise` stubs so `workbench.desktop.main.js` `JCn` / `Aco.provider.enterprise.id` boot cleanly without blank window); granted `contribSourceControlInputBoxMenu` to bundled `GhostHeartZer0.SerenityDev` and moved `serenity.gitGenerateCommitMessage` (`$(sparkle)`) into `scm/inputBox`.
+  - Seeded `models_dirs.json`, `models.json`, and `serenity_config.json` into `data/serenity_cache` / bundled extension and forwarded `serenitydev.modelsPath` in `serenity_main.mjs` so local GGUFs load immediately on boot (`55` models detected).
+  - Enabled `chat.disableAIFeatures: true` to block `github.copilot-chat` install prompts, and added sidecar logging to `sidecar.log` in `ide_build/serenity_main.mjs`.
+  - **Fix (Agent Window Restoration)**: Removed `"chat.disableAIFeatures": true` from workspace `.vscode/settings.json` to restore Copilot Chat in VS Code; changed `defaultChatAgent.extensionId` / `chatExtensionId` in `ide_build/build_serenityide.py` to `"GhostHeartZer0.serenity-isolated-chat"` (and updated `src/test/test_phase1_ide.py` + cleared `ghostheartzer0.serenity-dev` from `extensionsIdentifiers/disabled` in `VSCodium-win32-x64-1.143.17232/data/user-data/User/globalStorage/state.vscdb`) so VSCodium's `chat.disableAIFeatures: true` no longer disables `GhostHeartZer0.SerenityDev`.
+- **Verification**: `npm run package` clean, Node `vm.Script` webview JS syntax check clean, `build_serenityide.py --skip-npm-package` clean, and `25 passed` across `test_thought_and_tool_parsing.py`, `test_phase1_ide.py`, `test_phase2_phase3.py`, `test_finalization_v183.py`, and `tests/test_finalization_gates.py`.
+
+## Version 1.8.3 (SerenityIDE Finalization — Zero Copilot, Hover Telemetry HUD & Universal SSE)
+- **Fix**: SerenityIDE blank window — stop stripping `product.defaultChatAgent` (workbench boot `TypeError` `chatExtensionId`); fix `\r\r\n` in generated `.cmd` launchers (broken `^` continuation); GUI launcher clears `ELECTRON_RUN_AS_NODE`.
+- **Zero-Pass Copilot Removal & Profile Isolation (`ide_build/build_serenityide.py`, `.gitignore`, `.vscodeignore`, `src/test/test_phase1_ide.py`)**:
+  - Removed `defaultChatAgent` from `product.json` overlay and stripped Copilot/AI/telemetry keys (`defaultChatAgent`, `chatParticipantRegistry`, `aiGallery`, `aiCustomization`, `telemetryEndpoint`, `aiConfig`, `appCenter`, `msftInternalDomains`, `sendASmile`, `tasConfig`, `chatWelcomeView`, `voiceWsUrl`, `updateUrl`) and GitHub/Copilot `trustedExtensionAuthAccess` entries before recomputing `out/` checksums last.
+  - Injected `configurationDefaults` (`chat.disableAIFeatures: true`, `chat.commandCenter.enabled: false`, `chat.agent.enabled: false`, `inlineChat.enabled: false`, `github.copilot.enable: {"*": false}`, `workbench.secondarySideBar.defaultVisibility: "visible"`).
+  - Updated `SerenityIDE.cmd` with `--user-data-dir` and `--extensions-dir` isolation while preserving `SERENITY_PYTHON_PATH` and `SERENITY_DATA_DIR`.
+- **Hover-Open Telemetry HUD & Backend Timings (`src/workbench/telemetryHud.ts`, `src/workbench/statusBar.ts`, `serenity_core/inference/manager.py`, `serenity_core/state.py`)**:
+  - Added `TelemetryHud` status bar item (`$(pulse) <decode_tps> t/s · <pct>%`) with trusted Markdown hover tooltip showing model/slot, context usage bar, prefill/decode `tok/s`, input/output/KV-cached tokens, VRAM, and `[Compact Context]` / `[Local AI Settings]` command links.
+  - Extracted `llama-server` `timings` and `usage` (`stream_options: {"include_usage": true}`) in `generate_completion_stream` into `telemetry_sink` and `state.last_inference_telemetry` (exposed in `GET /api/status` and live `telemetry` SSE events).
+- **Standardized Universal SSE Protocol & Chat Webview (`serenity_core/orchestrator/engine.py`, `serenity_core/api/routes.py`, `src/extension.ts`, `src/workbench/chatWebviewHtml.ts`, `package.json`)**:
+  - Standardized `run_orchestration` SSE events (`thought_delta`, `response_delta`, `tool_start`, `tool_end`, `plan_update`, `question_ask`, `skill_loaded`, `subagent_start`, `subagent_end`, `telemetry`, `done`) while preserving `StreamingThoughtFilter` isolation and dual-event compatibility across `@serenity`, LM provider, `/v1/chat/completions`, `/v1/responses`, `/v1/completions`, and `/ask`.
+  - Added `POST /api/session/{id}/cancel`, `POST /api/session/{id}/answer`, `ask_user_question` tool, workspace `.agents/skills/*/SKILL.md` matching, `retainContextWhenHidden: true`, Secondary Side Bar first-launch placement, `serenity.focusChat` (`Ctrl+L` / `Ctrl+Alt+I`), `serenity.compactContext`, `requestAnimationFrame` streaming, Stop abort, and nested subagent/tool/plan/question cards.
+- **Verification**: Passed `npm run check-types`, `npm run lint`, `npm run package`, `ide_build/build_serenityide.py --skip-npm-package`, and `pytest` (`test_finalization_v183.py` + Phase 0–4 regression suites).
+
+## Version 1.8.2 (SerenityIDE Grey-Screen / `defaultChatAgent` Boot Fix)
+- **Sidecar, Overlay & Settings Fixes (`ide_build/serenity_main.mjs`, `ide_build/build_serenityide.py`, `.vscode/settings.json`, `src/test/test_phase1_ide.py`)**:
+  - Restored `ide_build/serenity_main.mjs` lines 4–20 from `HEAD`.
+  - Updated `build_serenityide.py` to patch from `product.json.bak` when present (preserving `"version": "1.143.17232"`), strip `voiceWsUrl` and `updateUrl`, set `"builtInExtensionsEnabledWithAutoUpdates": []` and `"trustedExtensionAuthAccess": {}` in `build_product_overlay()`, and fix `defaultChatAgent` IDs to `"GhostHeartZer0.SerenityDev"`.
+  - Updated `.vscode/settings.json` with `"chat.disableAIFeatures": false` and `"workbench.colorTheme": "Serenity Apex"`.
+  - Updated `src/test/test_phase1_ide.py` to validate zero-Copilot `defaultChatAgent` (`GhostHeartZer0.SerenityDev`), `builtInExtensionsEnabledWithAutoUpdates == []`, `trustedExtensionAuthAccess == {}`, and `version == "1.143.17232"`.
+- **JetBrains / Android Studio Plugin Compatibility (`jetbrains-plugin/build.gradle.kts`)**: Set `patchPluginXml.untilBuild` to `""` (omitting `until-build`, keeping `since-build="241"`) and rebuilt `jetbrains-plugin/build/distributions/serenitydev-jetbrains-plugin-1.0.0.zip` for Android Studio `AI-262.10968.63` and newer builds.
+- **Workbench Boot Fix (`ide_build/build_serenityide.py`, `ide_build/serenityide_product_overlay.json`)**: Removed `defaultChatAgent` from `COPILOT_AND_TELEMETRY_KEYS` and replaced it with a zero-Copilot, zero-URL `GhostHeartZer0.serenity-dev` stub in `build_product_overlay()`, preventing VSCodium 1.143.17232 `initServices()` (`JCn`) from crashing with `TypeError: Cannot read properties of undefined (reading 'chatExtensionId')` on `#monaco-parts-splash`.
+- **Verification**: Re-ran `ide_build/build_serenityide.py --skip-npm-package`, verified via CDP that `.monaco-workbench` mounts with zero renderer exceptions (`Welcome - SerenityIDE`), and passed `tests/test_finalization_gates.py` (`4 passed`).
 
 ## Version 1.8.1 (Phase 4 & Finalization — Serenity Ecosystem, Git AI, MiniBoss & Dynamic Tool Authoring)
 - **Gemma-4 Empty-Response Retry & Finalization Gates (`serenity_core/orchestrator/engine.py`, `tests/test_finalization_gates.py`)**: Added one-shot retry with relaxed sampling headroom (`temperature >= 0.4`, `min_p <= 0.02`) on empty model output; added unit gates for real-time `generate_completion_stream` SSE chunking, `arbitrate_fim_vram` VRAM saturation offloading, and `WorkspaceQueue.prune_stale()`.
