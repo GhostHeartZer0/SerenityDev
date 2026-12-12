@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "SerenityDev"
-version = "1.8.5"
+version = "1.8.6"
 description = "Local Python Agent interface running on llama.cpp with llama-server backend"
 authors = [{name = "GhostHeartZer0"}]
 maintainers = [{name = "GhostHeartZer0", email = "ccrg69@gmail.com"}]

@@ -2,7 +2,7 @@
   "name": "SerenityDev",
   "displayName": "Serenity Dev",
   "description": "Local Python Agent interface running on llama.cpp with llama-server backend.",
-  "version": "1.8.2",
+  "version": "1.8.6",
   "publisher": "GhostHeartZer0",
   "repository": {
     "type": "git",

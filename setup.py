@@ -26,7 +26,7 @@ from typing import Any
 ROOT = Path(__file__).resolve().parent
 VENV_DIR = ROOT / ".venv"
 IS_WIN = os.name == "nt"
-VERSION = "1.8.5"  # kept in sync with CHANGELOG.md (build_extension.py auto-syncs package.json from it)
+VERSION = "1.8.6"  # kept in sync with CHANGELOG.md (build_extension.py auto-syncs package.json from it)
 
 
 def read_requirements():
@@ -201,11 +201,8 @@ setup_args: dict[str, Any] = dict(
 
 def main(argv) -> int:
     no_venv = "--no-venv" in argv
-    if "--_in_venv" not in argv:
-        rc = ensure_venv(no_venv)
-        if rc != 0:
-            return rc
-        return 0  # re-exec child performs the real work
+    if "--_in_venv" not in argv and not no_venv and not in_venv():
+        return ensure_venv(no_venv)
     return 0 if setup_environment() else 1
 
 

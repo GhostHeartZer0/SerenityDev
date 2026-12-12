@@ -1,6 +1,10 @@
 # Change Log
 All notable changes to the 'SerenityDev' extension will be documented in this file.
 
+## Version 1.8.6 (Fresh-Clone Readiness & Post-Audit Setup Fixes)
+- **Fresh-Clone Readiness & Post-Audit Fixes (`c5ba919`, `setup.py`, `pyproject.toml`, `package.json`, `src/workbench/chatWebviewHtml.ts`, `src/workbench/telemetryHud.ts`, `Docs/pqc_test_vectors.json`)**:
+  - Added `.venv` bootstrap, lazy `setuptools` import, `npm run compile`, and inference readiness check to `setup.py`; fixed `--no-venv` / active-venv silent no-op in `setup.py:main()`; fixed `pyproject.toml` rename + schema; aligned `package.json` to `1.8.6`; restored `chatWebviewHtml.ts` and `telemetryHud.ts`; made PQC test vector paths repo-local.
+
 ## [Unreleased]
 - **Post-Quantum Cryptography (PQC) v2 Migration (Wave 3)**:
   - **Python Backend `:8002` & Auth (`serenity_core/security/pqc_crypto.py`, `serenity_core/security/middleware.py`, `serenity_core/api/routes.py`, `serenity_core/mcp/server.py`, `start_native_mcp.py`, `pre_commit_secret_check.py`)**:
