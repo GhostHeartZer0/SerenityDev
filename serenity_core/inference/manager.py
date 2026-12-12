@@ -79,6 +79,16 @@ def _save_compat_profile(model_name: str, gguf_path: str, gpu_layers: int, offlo
         pass
 
 
+def clear_compat_profiles() -> bool:
+    """Clears cached llama-server fallback compatibility overrides."""
+    try:
+        if os.path.exists(_COMPAT_CACHE_PATH):
+            os.remove(_COMPAT_CACHE_PATH)
+        return True
+    except Exception:
+        return False
+
+
 def _classify_llama_failure(err_text: str) -> str:
     lower = (err_text or "").lower()
     if any(k in lower for k in ("out of memory", "cudamalloc", "failed to allocate", "vram")):

@@ -3,10 +3,14 @@ fastapi>=0.100.0
 uvicorn[standard]>=0.20.0
 pydantic>=2.0.0
 httpx>=0.24.0
-cryptography>=41.0.0
+cryptography>=49.0.0
 python-dotenv>=1.0.0
 starlette>=0.27.0
 nvidia-ml-py>=13.0.0
+psutil>=5.9.0
+# Semantic vault code parsing (unconditional import in serenity_core/tools/semantic_vault.py)
+tree-sitter>=0.23.0
+tree-sitter-python>=0.23.0
 
 # Testing & Development
 pytest>=7.0.0

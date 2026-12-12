@@ -13,7 +13,8 @@ import java.nio.file.Paths
 class PqcAuthV2Test {
     private fun loadVectors(): JSONObject {
         val vectorPath: Path = Paths.get(
-            "c:\\Users\\ccrg6\\Desktop\\Serenities\\SerenityPC\\Docs\\pqc_test_vectors.json"
+            System.getenv("PQC_VECTORS_PATH")
+                ?: Paths.get("..", "Docs", "pqc_test_vectors.json").toString()
         )
         assertTrue("Test vectors not found at $vectorPath", Files.exists(vectorPath))
         return JSONObject(Files.readString(vectorPath, Charsets.UTF_8))

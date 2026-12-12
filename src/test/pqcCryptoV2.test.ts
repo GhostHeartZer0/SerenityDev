@@ -43,7 +43,8 @@ import {
     verifyHttpRequestV2,
 } from '../crypto/pqcCrypto.js';
 
-const DEFAULT_VECTORS_PATH = 'c:\\Users\\ccrg6\\Desktop\\Serenities\\SerenityPC\\Docs\\pqc_test_vectors.json';
+// Repo-local test vectors (jest runs from the repository root); override with PQC_VECTORS_PATH.
+const DEFAULT_VECTORS_PATH = 'Docs/pqc_test_vectors.json';
 
 interface VectorIdentity {
     fp_v2: string;
