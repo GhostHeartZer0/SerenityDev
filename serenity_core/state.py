@@ -96,6 +96,18 @@ post_edit_verify: bool = True
 post_edit_verify_cmd: str = ""
 offline_mode: bool = False
 dynamic_params_enabled: bool = True
+persist_settings: bool = False
+inject_agents_md: bool = True
+temperature: float = 0.2
+top_p: float = 0.9
+top_k: int = 40
+min_p: float = 0.05
+repeat_penalty: float = 1.1
+max_tokens: int = MAX_RESPONSE_TOKENS
+model_profiles: Dict[str, Dict[str, Any]] = {}
+active_session_cancellations: Dict[str, asyncio.Event] = {}
+pending_session_questions: Dict[str, Dict[str, Any]] = {}
+last_inference_telemetry: Dict[str, Any] = {}
 override_tensors: List[str] = []
 extra_roles: Dict[str, str] = {}
 
@@ -447,7 +459,7 @@ def load_server_config() -> None:
         print(f"[!] Failed to load serenity_config.json: {e}")
 
 
-def save_server_config() -> None:
+def save_server_config(force: bool = False) -> None:
     """Persists current server configuration atomically to serenity_config.json."""
     cfg_path = get_attr("SERENITY_CONFIG_PATH", SERENITY_CONFIG_PATH)
     roles_payload = dict(get_attr("extra_roles", extra_roles) or {})

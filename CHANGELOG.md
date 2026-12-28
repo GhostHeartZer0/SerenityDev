@@ -6,6 +6,15 @@ All notable changes to the 'SerenityDev' extension will be documented in this fi
   - Added `.venv` bootstrap, lazy `setuptools` import, `npm run compile`, and inference readiness check to `setup.py`; fixed `--no-venv` / active-venv silent no-op in `setup.py:main()`; fixed `pyproject.toml` rename + schema; aligned `package.json` to `1.8.6`; restored `chatWebviewHtml.ts` and `telemetryHud.ts`; made PQC test vector paths repo-local.
 
 ## [Unreleased]
+- **SerenityIDE Startup Fixes (2026-12-28)**:
+  - **Gray Window Fix (`VSCodium-win32-x64-1.143.17232/resources/app/product.json`)**: Restored missing `defaultChatAgent` configuration block from `product.json.bak`. The workbench renderer was crashing before paint due to `undefined.chatExtensionId` access when the block was absent.
+  - **Python Environment Bootstrap (`.venv/`)**: Created virtual environment and installed all dependencies from `requirements.txt` (fastapi, uvicorn, pydantic, httpx, cryptography, tree-sitter, etc.) to resolve `ModuleNotFoundError` in sidecar server.
+  - **Process Lock Cleanup**: Killed stale VSCodium instance holding single-instance lock; removed stale `code.lock` from `data/user-data/`.
+  - **GPU Cache Reset**: Cleared `GPUCache`, `CachedData`, and `Code Cache` directories to force fresh renderer initialization.
+  - **Verification**: IDE launches successfully with workbench rendering ("Welcome - SerenityIDE" window), sidecar health check returns `{"status": "ok", "server": "SerenityOrchestrator"}` on `:8002`.
+- **llama.cpp v1.2.0 Prep (`.gitignore`)**: Added `bin/`, `EDITLOG/`, and `TOOLS/` to `.gitignore` for local `llama-server.exe` CUDA binary deployment, gitignored edit logs, and 4GB build tools (LLVM20, VSBuildTools, VSCache).
+- **GGUF Header Guard Hardening & Qwen4 Auto-Restore (`serenity_core/hardware.py`, `src/test/test_section3_port.py`)**:
+  - Hardened `patch_gguf_architecture` to open `"rb"` first (opening `"r+b"` only when a known safe repair is queued), added `qwen4exp`/`qwen4`/`qwen4exp_ple` restore guard, synced `KNOWN_NATIVE_ARCHS`, and removed the destructive fallback that overwrote unknown architectures to `llama` (`8 passed` in `src/test/test_section3_port.py`).
 - **Post-Quantum Cryptography (PQC) v2 Migration (Wave 3)**:
   - **Python Backend `:8002` & Auth (`serenity_core/security/pqc_crypto.py`, `serenity_core/security/middleware.py`, `serenity_core/api/routes.py`, `serenity_core/mcp/server.py`, `start_native_mcp.py`, `pre_commit_secret_check.py`)**:
     - Replaced `SHA3-512(MAC || ts || secret)` in `PQCEnforcementMiddleware` with Hybrid `Ed25519 + ML-DSA-65` (`X-PQC-Sig-V2`, `X-PQC-Key-ID`, `X-PQC-Timestamp` ±30s, `X-PQC-Nonce` replay cache) via `pqc_crypto.verify_http_request_v2(..., ctx=CTX_AUTH)`; rejected legacy `X-PQC-Signature`; added v2 headers to `CORSMiddleware`.

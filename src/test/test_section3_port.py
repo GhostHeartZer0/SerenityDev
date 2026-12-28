@@ -128,6 +128,19 @@ def test_patch_gguf_architecture_repairs_corrupted_gemma_and_preserves_valid(tmp
     assert patch_gguf_architecture(str(valid_gguf)) is False
     assert valid_gguf.read_bytes() == before
 
+    corrupt_qwen4 = tmp_path / "qwen4-corrupt.gguf"
+    _write_synthetic_gguf(corrupt_qwen4, arch="llama\x00\x00\x00", prefix="llama\x00\x00\x00", tok_model="gpt2")
+    assert patch_gguf_architecture(str(corrupt_qwen4)) is True
+    q4_raw = corrupt_qwen4.read_bytes()
+    assert b"qwen4exp" in q4_raw
+    assert patch_gguf_architecture(str(corrupt_qwen4)) is False
+
+    unknown_gguf = tmp_path / "future-arch.gguf"
+    _write_synthetic_gguf(unknown_gguf, arch="future_arch_v9", prefix="future_arch_v9", tok_model="gpt2")
+    unk_before = unknown_gguf.read_bytes()
+    assert patch_gguf_architecture(str(unknown_gguf)) is False
+    assert unknown_gguf.read_bytes() == unk_before
+
 
 def test_kv_manager_and_dynamic_params():
     assert TurboQuantCache.normalize_llama_server_type("turbo4_tcq") == "q4_0"

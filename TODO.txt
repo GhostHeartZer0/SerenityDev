@@ -1,3 +1,4 @@
+- Clean `CHANGELOG.md` & filter `TODO.txt` (remove obsolete/already-verified items)
 [DONE] Permission Levels & Optional 5-Stage Workflow (replaced 0-7 / Deep Cook in UX & orchestration):
 - Implemented `read_only`, `edit`, `ask_command`, `full_auto` + optional 5-stage workflow (`Analyze & Plan -> Review & Refine -> Delegate & Execute -> Verify & Modify -> Confirm Tests Pass & Document`) with backward-compatible `get_autonomy_spec` shims. [Done]
 

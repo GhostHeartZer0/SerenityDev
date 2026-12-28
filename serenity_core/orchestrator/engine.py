@@ -481,6 +481,74 @@ def _extract_mode_and_prompt(request: QueryRequest) -> tuple[str, str]:
         mode = "agent"
     return (mode, raw_prompt or request.prompt)
 
+def _iter_skill_roots(primary_ws: str) -> List[tuple[str, str]]:
+    """Return ordered (source_label, directory) roots for skill discovery."""
+    home_agents = os.path.join(os.path.expanduser("~"), ".agents")
+    bundled_agents = os.path.join(state.workspace_dir, ".agents")
+    roots: List[tuple[str, str]] = [
+        ("workspace", os.path.join(primary_ws, ".agents", "skills")),
+        ("workspace", os.path.join(primary_ws, ".agents")),
+        ("user", os.path.join(home_agents, "skills")),
+        ("user", home_agents),
+        ("bundled", os.path.join(bundled_agents, "skills")),
+    ]
+    seen_dirs: set[str] = set()
+    unique: List[tuple[str, str]] = []
+    for label, d in roots:
+        if not d or not os.path.isdir(d):
+            continue
+        rp = os.path.normcase(os.path.realpath(d))
+        if rp in seen_dirs:
+            continue
+        seen_dirs.add(rp)
+        unique.append((label, d))
+    return unique
+
+
+def list_available_skills(primary_ws: str) -> List[Dict[str, str]]:
+    """Discover all available SKILL.md definitions across workspace, user ~/.agents, and bundled roots."""
+    skills: List[Dict[str, str]] = []
+    seen_names: set[str] = set()
+    for source_label, root_dir in _iter_skill_roots(primary_ws):
+        try:
+            entries = sorted(os.scandir(root_dir), key=lambda e: e.name)[:30]
+        except Exception:
+            continue
+        for entry in entries:
+            if not entry.is_dir() or entry.name.lower() in ("rules", "agents", "skills"):
+                continue
+            skill_file = os.path.join(entry.path, "SKILL.md")
+            if not os.path.isfile(skill_file):
+                continue
+            try:
+                text = open(skill_file, "r", encoding="utf-8", errors="ignore").read(16384)
+            except Exception:
+                continue
+            name = entry.name
+            desc = ""
+            fm = re.match(r"^---\s*\r?\n(.*?)\r?\n---", text, re.DOTALL)
+            if fm:
+                body = fm.group(1)
+                nm = re.search(r"^name:\s*(.+)$", body, re.MULTILINE)
+                dm = re.search(r"^description:\s*(.+)$", body, re.MULTILINE)
+                if nm:
+                    name = nm.group(1).strip().strip("\"'")
+                if dm:
+                    desc = dm.group(1).strip().strip("\"'")
+            key = name.lower()
+            if key in seen_names:
+                continue
+            seen_names.add(key)
+            skills.append({
+                "skill_name": name,
+                "description": desc[:240],
+                "body": text[:8192],
+                "source": source_label,
+                "path": skill_file,
+            })
+    return skills
+
+
 async def run_orchestration(request: QueryRequest, http_request: Request) -> AsyncGenerator[Dict[str, Any], None]:
     _CURRENT_MODEL = state.get_attr("CURRENT_MODEL", state.CURRENT_MODEL)
     _SUPERVISOR_MODEL = state.get_attr("SUPERVISOR_MODEL", state.SUPERVISOR_MODEL)

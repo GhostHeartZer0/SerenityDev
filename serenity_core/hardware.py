@@ -283,10 +283,11 @@ KNOWN_NATIVE_ARCHS = {
     "llama", "gemma", "gemma2", "gemma3", "gemma3n", "gemma4", "gemma4-assistant",
     "muse", "glimmer", "muse-glimmer", "nemotron", "nemotron_h", "nemotron_h_moe",
     "gpt-oss", "olmo", "olmo2", "olmoe", "phi", "phi2", "phi3", "deepseek",
-    "deepseek2", "deepseek3", "qwen", "qwen2", "qwen35", "granite", "granitemoe",
+    "deepseek2", "deepseek3", "qwen", "qwen2", "qwen3", "qwen3moe", "qwen35", "qwen35moe",
+    "qwen4", "qwen4exp", "qwen4exp_ple", "granite", "granitemoe",
     "granitehybrid", "command-r", "cohere2", "dbrx", "chatglm", "glm4", "glm4moe",
     "rwkv6", "rwkv7", "chameleon", "bitnet", "t5", "t5encoder", "exaone", "exaone4",
-    "exaone-moe", "smollm3", "lfm2", "lfm2moe", "mamba", "mamba2", "jamba",
+    "exaone-moe", "smollm3", "lfm2", "lfm2moe", "lfm3", "clip", "mamba", "mamba2", "jamba",
     "starcoder", "starcoder2", "internlm2", "minicpm", "minicpm3", "ricursive",
     "inkling2", "inkling2_loop",
 }
@@ -295,15 +296,14 @@ KNOWN_NATIVE_ARCHS = {
 def patch_gguf_architecture(
     model_path: str, new_arch: str = "llama", default_arch: Optional[str] = None
 ) -> bool:
-    """Repair corrupted Gemma/pre-tokenizer metadata or unknown GGUF architectures in-place."""
+    """Repair corrupted Gemma/Qwen4/pre-tokenizer metadata in-place (read-only unless repair needed)."""
     if default_arch and not new_arch:
         new_arch = default_arch
     if not model_path or not os.path.exists(model_path):
         return False
 
     try:
-        patched_anything = False
-        with open(model_path, "r+b") as f:
+        with open(model_path, "rb") as f:
             if f.read(4) != b"GGUF":
                 return False
             _version = struct.unpack("<I", f.read(4))[0]
@@ -342,7 +342,7 @@ def patch_gguf_architecture(
                 val_type = struct.unpack("<I", f.read(4))[0]
                 val_start_pos = f.tell()
 
-                if key_str == "general.architecture":
+                if key_str.rstrip("\x00") == "general.architecture" and val_type == 8:
                     val_str_pos, val_str_len, val_str = read_str_meta(f)
                     arch_key_info = (val_str_pos, val_str_len, val_str.rstrip("\x00"))
                 elif val_type == 8:
@@ -356,112 +356,153 @@ def patch_gguf_architecture(
 
                 kv_records.append((key_pos, key_len, key_str, val_start_pos, val_type, None, None, None))
 
-            if not arch_key_info:
-                return False
+        if not arch_key_info:
+            return False
 
-            val_str_pos, val_str_len, orig_arch = arch_key_info
-            orig_arch_clean = orig_arch.rstrip("\x00")
-            detected_prefix = None
-            tokenizer_model = None
-            general_name = None
+        val_str_pos, val_str_len, orig_arch = arch_key_info
+        orig_arch_clean = orig_arch.rstrip("\x00")
+        detected_prefix = None
+        tokenizer_model = None
+        tokenizer_pre = None
+        general_name = None
+        has_qwen4_keys = False
 
-            for rec in kv_records:
-                k_str = rec[2].rstrip("\x00")
-                val_str = rec[7].rstrip("\x00") if rec[7] else None
-                if ".context_length" in k_str or ".block_count" in k_str:
-                    detected_prefix = k_str.split(".")[0].lower()
-                if k_str == "tokenizer.ggml.model" and val_str:
-                    tokenizer_model = val_str.lower()
-                elif k_str in ("general.name", "general.basename") and val_str:
-                    general_name = val_str.lower()
+        for rec in kv_records:
+            k_str = rec[2].rstrip("\x00")
+            val_str = rec[7].rstrip("\x00") if rec[7] else None
+            if ".context_length" in k_str or ".block_count" in k_str:
+                detected_prefix = k_str.split(".")[0].lower()
+            if any(m in k_str for m in (".ple.layers", ".hyper_connection.", ".attention.indexer.")):
+                has_qwen4_keys = True
+            if k_str == "tokenizer.ggml.model" and val_str:
+                tokenizer_model = val_str.lower()
+            elif k_str == "tokenizer.ggml.pre" and val_str:
+                tokenizer_pre = val_str.lower()
+            elif k_str in ("general.name", "general.basename") and val_str:
+                general_name = val_str.lower()
 
-            orig_arch_lower = orig_arch_clean.lower()
-            model_base = os.path.basename(model_path).lower()
+        orig_arch_lower = orig_arch_clean.lower()
+        model_base = os.path.basename(model_path).lower()
 
-            is_corrupted_gemma = False
-            gemma_restore_arch = None
-            if orig_arch_lower == "llama":
-                if tokenizer_model and "gemma" in tokenizer_model:
-                    is_corrupted_gemma = True
-                    gemma_restore_arch = tokenizer_model
-                elif general_name and "gemma" in general_name:
-                    is_corrupted_gemma = True
-                    gemma_restore_arch = (
-                        "gemma4"
-                        if ("gemma-4" in general_name or "gemma4" in general_name)
-                        else ("gemma2" if ("gemma-2" in general_name or "gemma2" in general_name) else "gemma")
-                    )
-                elif "gemma" in model_base:
-                    is_corrupted_gemma = True
-                    gemma_restore_arch = (
-                        "gemma4"
-                        if ("gemma-4" in model_base or "gemma4" in model_base)
-                        else ("gemma2" if ("gemma-2" in model_base or "gemma2" in model_base) else "gemma")
-                    )
+        is_corrupted_gemma = False
+        gemma_restore_arch = None
+        if orig_arch_lower == "llama":
+            if tokenizer_model and "gemma" in tokenizer_model:
+                is_corrupted_gemma = True
+                gemma_restore_arch = tokenizer_model
+            elif general_name and "gemma" in general_name:
+                is_corrupted_gemma = True
+                gemma_restore_arch = (
+                    "gemma4"
+                    if ("gemma-4" in general_name or "gemma4" in general_name)
+                    else ("gemma2" if ("gemma-2" in general_name or "gemma2" in general_name) else "gemma")
+                )
+            elif "gemma" in model_base:
+                is_corrupted_gemma = True
+                gemma_restore_arch = (
+                    "gemma4"
+                    if ("gemma-4" in model_base or "gemma4" in model_base)
+                    else ("gemma2" if ("gemma-2" in model_base or "gemma2" in model_base) else "gemma")
+                )
 
-            if is_corrupted_gemma and gemma_restore_arch:
-                target_arch = gemma_restore_arch
-            elif any(k in orig_arch_lower for k in ("muse", "glimmer", "gemma")) or orig_arch_lower == "spark2_5":
-                target_arch = orig_arch_clean
-            elif orig_arch_lower in KNOWN_NATIVE_ARCHS:
-                target_arch = orig_arch_clean
-            elif detected_prefix == "llama":
-                target_arch = "llama"
-            else:
-                target_arch = new_arch or default_arch or orig_arch_clean
+        is_corrupted_qwen4 = False
+        qwen4_restore_arch = None
+        if orig_arch_lower == "llama" and not is_corrupted_gemma:
+            if (
+                (tokenizer_pre and "qwen4" in tokenizer_pre)
+                or (general_name and ("qwen4" in general_name or "qwen-4" in general_name))
+                or ("qwen4" in model_base or "qwen-4" in model_base)
+                or has_qwen4_keys
+            ):
+                is_corrupted_qwen4 = True
+                if val_str_len == 12:
+                    qwen4_restore_arch = "qwen4exp_ple"
+                elif val_str_len >= 8:
+                    qwen4_restore_arch = "qwen4exp"
+                else:
+                    qwen4_restore_arch = "qwen4"
 
-            if orig_arch_clean != target_arch:
-                target_bytes = target_arch.encode("utf-8")
-                if len(target_bytes) <= val_str_len:
-                    f.seek(val_str_pos + 8)
-                    f.write(target_bytes + b"\x00" * (val_str_len - len(target_bytes)))
-                    state.log_message(f"[GGUF PATCH] Patched general.architecture: '{orig_arch_clean}' -> '{target_arch}'")
-                    patched_anything = True
+        if is_corrupted_gemma and gemma_restore_arch:
+            target_arch = gemma_restore_arch
+        elif is_corrupted_qwen4 and qwen4_restore_arch:
+            target_arch = qwen4_restore_arch
+        else:
+            # NEVER blindly overwrite an unknown/unlisted architecture to 'llama' (prevents irreversible GGUF corruption).
+            _ = (KNOWN_NATIVE_ARCHS, new_arch, default_arch)
+            target_arch = orig_arch_clean
 
+        pending_writes = []
+
+        if orig_arch_clean != target_arch:
+            target_bytes = target_arch.encode("utf-8")
+            if len(target_bytes) <= val_str_len:
+                pending_writes.append((
+                    val_str_pos + 8,
+                    target_bytes + b"\x00" * (val_str_len - len(target_bytes)),
+                    f"[GGUF PATCH] Patched general.architecture: '{orig_arch_clean}' -> '{target_arch}'",
+                ))
+
+        for rec in kv_records:
+            k_str, val_str_p, val_str_l, val_s = rec[2].rstrip("\x00"), rec[5], rec[6], rec[7]
+            if k_str == "tokenizer.ggml.pre" and val_s and val_str_p is not None:
+                if val_s.rstrip("\x00").lower() == "minicpm5":
+                    new_pre_bytes = b"default"
+                    if len(new_pre_bytes) <= val_str_l:
+                        pending_writes.append((
+                            val_str_p + 8,
+                            new_pre_bytes + b"\x00" * (val_str_l - len(new_pre_bytes)),
+                            f"[GGUF PATCH] Patched tokenizer.ggml.pre: '{val_s}' -> 'default'",
+                        ))
+
+        if "gemma" in orig_arch_lower or is_corrupted_gemma:
             for rec in kv_records:
                 k_str, val_str_p, val_str_l, val_s = rec[2].rstrip("\x00"), rec[5], rec[6], rec[7]
-                if k_str == "tokenizer.ggml.pre" and val_s and val_str_p is not None:
-                    if val_s.rstrip("\x00").lower() == "minicpm5":
-                        new_pre_bytes = b"default"
-                        if len(new_pre_bytes) <= val_str_l:
-                            f.seek(val_str_p + 8)
-                            f.write(new_pre_bytes + b"\x00" * (val_str_l - len(new_pre_bytes)))
-                            state.log_message(f"[GGUF PATCH] Patched tokenizer.ggml.pre: '{val_s}' -> 'default'")
-                            patched_anything = True
+                if k_str == "tokenizer.ggml.model" and val_s and "llama" in val_s.lower() and val_str_p is not None:
+                    new_val = gemma_restore_arch or ("gemma4" if val_str_l >= 6 else "gemma")
+                    new_val_bytes = new_val.encode("utf-8")
+                    if len(new_val_bytes) <= val_str_l:
+                        pending_writes.append((
+                            val_str_p + 8,
+                            new_val_bytes + b"\x00" * (val_str_l - len(new_val_bytes)),
+                            f"[GGUF RESTORE] Restored '{k_str}' -> '{new_val}'",
+                        ))
 
-            if "gemma" in orig_arch_lower or is_corrupted_gemma:
-                for rec in kv_records:
-                    k_str, val_str_p, val_str_l, val_s = rec[2].rstrip("\x00"), rec[5], rec[6], rec[7]
-                    if k_str == "tokenizer.ggml.model" and val_s and "llama" in val_s.lower() and val_str_p is not None:
-                        new_val = gemma_restore_arch or ("gemma4" if val_str_l >= 6 else "gemma")
-                        new_val_bytes = new_val.encode("utf-8")
-                        if len(new_val_bytes) <= val_str_l:
-                            f.seek(val_str_p + 8)
-                            f.write(new_val_bytes + b"\x00" * (val_str_l - len(new_val_bytes)))
-                            state.log_message(f"[GGUF RESTORE] Restored '{k_str}' -> '{new_val}'")
-                            patched_anything = True
+        if detected_prefix and f"{detected_prefix}." != f"{target_arch}.":
+            old_prefix = f"{detected_prefix}."
+            new_prefix = f"{target_arch}."
+            prefix_patched_count = 0
+            for rec in kv_records:
+                key_pos, key_len, key_str = rec[0], rec[1], rec[2]
+                clean_key = key_str.rstrip("\x00")
+                if clean_key.startswith(old_prefix):
+                    new_key_str = new_prefix + clean_key[len(old_prefix):]
+                    new_key_bytes = new_key_str.encode("utf-8")
+                    if len(new_key_bytes) <= key_len:
+                        pending_writes.append((
+                            key_pos + 8,
+                            new_key_bytes + b"\x00" * (key_len - len(new_key_bytes)),
+                            "",
+                        ))
+                        prefix_patched_count += 1
+            if prefix_patched_count > 0:
+                pending_writes.append((
+                    -1,
+                    b"",
+                    f"[GGUF PATCH] Patched {prefix_patched_count} KV key prefixes '{old_prefix}' -> '{new_prefix}'",
+                ))
 
-            if detected_prefix and f"{detected_prefix}." != f"{target_arch}.":
-                old_prefix = f"{detected_prefix}."
-                new_prefix = f"{target_arch}."
-                prefix_patched_count = 0
-                for rec in kv_records:
-                    key_pos, key_len, key_str = rec[0], rec[1], rec[2]
-                    clean_key = key_str.rstrip("\x00")
-                    if clean_key.startswith(old_prefix):
-                        new_key_str = new_prefix + clean_key[len(old_prefix):]
-                        new_key_bytes = new_key_str.encode("utf-8")
-                        if len(new_key_bytes) <= key_len:
-                            f.seek(key_pos + 8)
-                            f.write(new_key_bytes + b"\x00" * (key_len - len(new_key_bytes)))
-                            prefix_patched_count += 1
-                if prefix_patched_count > 0:
-                    state.log_message(
-                        f"[GGUF PATCH] Patched {prefix_patched_count} KV key prefixes '{old_prefix}' -> '{new_prefix}'"
-                    )
-                    patched_anything = True
+        if not pending_writes:
+            return False
 
-        return patched_anything
+        with open(model_path, "r+b") as f:
+            for offset, payload, msg in pending_writes:
+                if offset >= 0:
+                    f.seek(offset)
+                    f.write(payload)
+                if msg:
+                    state.log_message(msg)
+
+        return True
     except Exception as e:
         state.log_message(f"[GGUF PATCH] Skipped/failed on '{os.path.basename(model_path)}': {e}")
         return False

@@ -294,7 +294,8 @@ def test_dynamic_tool_manifest_sign_verify_and_tamper_block(tmp_path, monkeypatc
     assert registry.is_file_approved(str(tool_file)) is True
 
     mdata = json.loads(manifest_path.read_text(encoding="utf-8"))
-    mdata["sig"] = "A" + mdata["sig"][1:]
+    flipped = "B" if mdata["sig"][0] == "A" else "A"
+    mdata["sig"] = flipped + mdata["sig"][1:]
     manifest_path.write_text(json.dumps(mdata), encoding="utf-8")
     v_ok, v_reason = registry.verify_manifest()
     assert v_ok is False

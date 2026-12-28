@@ -10,6 +10,8 @@ venv/
 # Build & Test output
 out/
 dist/
+bin/
+EDITLOG/
 .vscode-test/
 .serenity_cache/
 .serenity/
@@ -44,6 +46,7 @@ cert.key
 # Build Artifacts
 *.vsix
 VSCodium-*/
+TOOLS/
 extensions/serenity-dev/
 resources/
 user-data/
